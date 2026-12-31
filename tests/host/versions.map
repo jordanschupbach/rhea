@@ -1,0 +1,2 @@
+OLD_1.0 { global: first; api_*; local: *; };
+NEW_2.0 { global: second; } OLD_1.0;

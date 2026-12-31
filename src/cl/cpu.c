@@ -4,11 +4,16 @@
 #include <math.h>
 #include <sched.h>
 
+struct Work;
 struct NativeProgram {
     RCC_State *rcc;
     void (**fn)(void *, char *);
     size_t *stack;          /* for one work-item of each kernel with barriers, otherwise 0 */
+    struct Simd { int lanes, barriers; int (*fn)(struct Work *, char *, char *, uint64_t, uint32_t); size_t frame, size; void *code; } *simd; /* our own code, three for each kernel, made when it is needed; see SIMD_ */
+    atomic_int *ns;      /* what a group of each kernel takes */
+    char *globals;
     rh_Module *mod;
+    int lanes;              /* 16 or 8 */
 };
 
 /* ---- fibers: every work-item of a kernel with barriers has its own stack ---- */
@@ -111,31 +116,87 @@ static int fiber_group(Worker *t, const Work *g, size_t stacksize) {
     return CL_SUCCESS;
 }
 
+/* ---- work-items in step: 16, or 8 with AVX2 ---- */
+
+enum { SIMD_FULL, SIMD_PART, SIMD_ONE }; /* all lanes; some of them; one */
+
+static int simd_group(Worker *t, Work *g, const struct Simd *s, const struct Simd *part, char *args) { /* part: for the last ones of a row, or NULL if all lanes are always used */
+    size_t n0 = g->lsize[0], frame = part && part->frame > s->frame ? part->frame : s->frame, step = (size_t)s->lanes, nv = (n0 + step - 1) / step, rows = (size_t)(g->lsize[1] * g->lsize[2]), frames = s->barriers ? nv * rows : 1, v;
+    int at = 0, next = 0;
+    if (t->nstacks < frames * frame) {
+        if (t->stacks) munmap(t->stacks, t->nstacks);
+        t->nstacks = (frames * frame + 4095) & ~(size_t)4095;
+        t->stacks = mmap(NULL, t->nstacks, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (t->stacks == MAP_FAILED) { t->stacks = NULL; t->nstacks = 0; return CL_OUT_OF_RESOURCES; }
+    }
+    do { /* from one barrier to the next */
+        for (v = 0; v < nv * rows; v++) {
+            size_t i = v % nv, left = n0 - i * step;
+            g->lid[0] = i * step;
+            g->lid[1] = v / nv % g->lsize[1];
+            g->lid[2] = v / nv / g->lsize[1];
+            next = (left >= step ? s : part)->fn(g, args, t->stacks + (s->barriers ? v * frame : 0), (uint64_t)at, step == 1 ? 1 : left >= step ? (1u << step) - 1 : (1u << left) - 1);
+        }
+        at = next;
+    } while (at);
+    return CL_SUCCESS;
+}
+
+static const struct Simd *simd_get(NativeProgram *p, int kernel, int kind) { /* NULL if it cannot be made; one call at a time for each program */
+    struct Simd *s = &p->simd[3 * kernel + kind];
+    union { void *p; int (*fn)(struct Work *, char *, char *, uint64_t, uint32_t); } u;
+    rh_X64 x;
+    if (s->fn) return s;
+    if (s->lanes) return NULL; /* tried before */
+    s->lanes = kind == SIMD_ONE ? 1 : p->lanes;
+    if (rh_emit_x64(p->mod, kernel, s->lanes, kind == SIMD_FULL, p->lanes == 8, (uint64_t)(uintptr_t)p->globals, &x)) {
+        if (getenv("RHEA_DEBUG")) fprintf(stderr, "rhea: kernel %s %s: %s\n", p->mod->kernel[kernel].name, kind == SIMD_ONE ? "needs revise" : "runs without SIMD", x.why);
+        return NULL;
+    }
+    s->size = (x.n + 4095) & ~(size_t)4095;
+    s->code = mmap(NULL, s->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (s->code == MAP_FAILED) { s->code = NULL; free(x.code); return NULL; }
+    memcpy(s->code, x.code, x.n);
+    free(x.code);
+    if (mprotect(s->code, s->size, PROT_READ | PROT_EXEC)) return NULL;
+    u.p = s->code;
+    s->frame = x.frame;
+    s->barriers = x.barriers;
+    s->fn = u.fn;
+    return s;
+}
+
 /* ---- the pool ---- */
 
+enum { MAXSHARE = 256 };
 static struct {
     pthread_mutex_t run, lock;  /* run: held by the queue whose kernel runs */
     pthread_cond_t wake, idle;
     Worker *worker; int nworker; /* worker 0 is the thread of the queue */
     unsigned turn;
-    int busy;
+    int busy, open;             /* workers at it; whether more may join */
+    size_t want;                /* how many more are of use */
+    int awake;                  /* workers that look for work without sleeping */
     Launch *l;
+    const struct Simd *simd, *part;
     void (*fn)(void *, char *);
-    size_t stack, total, chunk;
-    atomic_size_t next;
+    size_t stack, total;
+    int nshare;                 /* the groups are cut into so many shares. A worker begins with its own, which is
+                                   the same one every time: its cache may still have the data. Then it helps others. */
+    struct { atomic_size_t next; size_t end, chunk; char pad[40]; } share[MAXSHARE];
     atomic_int error;
 } pool = {.run = PTHREAD_MUTEX_INITIALIZER, .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER, .idle = PTHREAD_COND_INITIALIZER};
 
-static void pool_work(Worker *t) {
+static size_t pool_work(Worker *t) { /* returns how many groups it did */
     Launch *l = pool.l;
     Work w;
-    size_t i, end;
-    int k;
+    size_t i, end, done = 0;
+    int k, n, s;
     memset(&w, 0, sizeof w);
     if (l->localmem > t->nlocal) {
         free(t->local);
         t->nlocal = (l->localmem + 4095) & ~(size_t)4095;
-        if (posix_memalign((void **)&t->local, 4096, t->nlocal)) { t->local = NULL; t->nlocal = 0; atomic_store(&pool.error, CL_OUT_OF_RESOURCES); return; }
+        if (posix_memalign((void **)&t->local, 4096, t->nlocal)) { t->local = NULL; t->nlocal = 0; atomic_store(&pool.error, CL_OUT_OF_RESOURCES); return 0; }
     }
     for (k = 0; k < 3; k++) { w.lsize[k] = l->local[k]; w.ngroups[k] = l->groups[k]; w.offset[k] = l->offset[k]; }
     w.dim = l->dim;
@@ -143,25 +204,46 @@ static void pool_work(Worker *t) {
     w.local = t->local;
     t->fn = pool.fn;
     t->args = l->block;
-    while ((i = atomic_fetch_add(&pool.next, pool.chunk)) < pool.total && !atomic_load(&pool.error)) {
-        end = pool.total - i < pool.chunk ? pool.total : i + pool.chunk;
+    for (n = 0, s = (int)(t - pool.worker) % pool.nshare; n < pool.nshare; n++, s = s + 1 == pool.nshare ? 0 : s + 1)
+    while (atomic_load_explicit(&pool.share[s].next, memory_order_relaxed) < pool.share[s].end && (i = atomic_fetch_add(&pool.share[s].next, pool.share[s].chunk)) < pool.share[s].end && !atomic_load(&pool.error)) {
+        end = pool.share[s].end - i < pool.share[s].chunk ? pool.share[s].end : i + pool.share[s].chunk;
+        done += end - i;
         for (; i < end; i++) {
             w.group[0] = i % l->groups[0];
             w.group[1] = i / l->groups[0] % l->groups[1];
             w.group[2] = i / (l->groups[0] * l->groups[1]);
-            if (!pool.stack) pool.fn(&w, l->block);
-            else if ((k = fiber_group(t, &w, pool.stack)) != 0) { atomic_store(&pool.error, k); return; }
+            if (pool.simd) { if ((k = simd_group(t, &w, pool.simd, pool.part, l->block)) != 0) { atomic_store(&pool.error, k); return 0; } }
+            else if (!pool.stack) pool.fn(&w, l->block);
+            else if ((k = fiber_group(t, &w, pool.stack)) != 0) { atomic_store(&pool.error, k); return 0; }
         }
     }
+    return done;
 }
 
+enum { SPINNERS = 15 };
 static void *pool_main(void *arg) {
     Worker *t = arg;
     unsigned seen = 0;
+    int slept = 0;
     pthread_mutex_lock(&pool.lock);
     for (;;) {
-        while (pool.turn == seen) pthread_cond_wait(&pool.wake, &pool.lock);
+        while (pool.turn == seen || !pool.open || !pool.want) {
+            uint64_t until;
+            seen = pool.turn; /* what is under way needs no more */
+            if (!slept && pool.awake < SPINNERS) { /* launches often follow each other closely */
+                pool.awake++;
+                pthread_mutex_unlock(&pool.lock);
+                until = now() + 50000;
+                while (*(unsigned volatile *)&pool.turn == seen && now() < until) {}
+                pthread_mutex_lock(&pool.lock);
+                pool.awake--;
+                slept = pool.turn == seen;
+            } else { pthread_cond_wait(&pool.wake, &pool.lock); slept = 0; }
+        }
         seen = pool.turn;
+        slept = 0;
+        pool.want--;
+        pool.busy++;
         pthread_mutex_unlock(&pool.lock);
         pool_work(t);
         pthread_mutex_lock(&pool.lock);
@@ -186,25 +268,61 @@ static int pool_start(int n) { /* the caller has pool.run */
 
 static int cpu_run(cl_device_id d, Launch *l) {
     NativeProgram *p = l->native;
-    int e;
+    uint64_t start;
+    size_t i, others = 0;
+    int e, wake;
     pthread_mutex_lock(&pool.run);
     if ((e = pool_start((int)d->units)) != 0) { pthread_mutex_unlock(&pool.run); return e; }
     pool.l = l;
     pool.fn = p->fn[l->index];
     pool.stack = p->stack[l->index];
+    pool.simd = pool.part = NULL;
+    if (p->simd) {
+        size_t n0 = l->local[0], L = (size_t)p->lanes;
+        if (n0 > 1 && p->simd[3 * l->index + SIMD_FULL].fn) {
+            if (n0 % L) pool.part = simd_get(p, l->index, SIMD_PART);
+            pool.simd = n0 < L ? pool.part : simd_get(p, l->index, SIMD_FULL);
+        }
+        if (!pool.simd || (n0 % L && !pool.part)) pool.simd = simd_get(p, l->index, SIMD_ONE);
+    }
     pool.total = l->groups[0] * l->groups[1] * l->groups[2];
-    pool.chunk = pool.total / (d->units * 16) + 1;
-    atomic_store(&pool.next, 0);
     atomic_store(&pool.error, 0);
-    if (pool.total > 1) {
+    i = (size_t)atomic_load(&p->ns[l->index]);
+    wake = pool.total > 1 && (!i || i * (double)pool.total > 8000); /* waking the others takes about as long */
+    if (wake) {
+        size_t n = (size_t)pool.nworker - 1;
+        if (n > pool.total - 1) n = pool.total - 1;
+        if (i && i * (double)pool.total < 4000.0 * (double)n) n = (size_t)(i * (double)pool.total / 4000); /* each should have something to do */
+        others = n;
+    }
+    pool.nshare = others + 1 < MAXSHARE ? (int)others + 1 : MAXSHARE;
+    for (e = 0; e < pool.nshare; e++) {
+        size_t from = pool.total * (size_t)e / (size_t)pool.nshare, end = pool.total * (size_t)(e + 1) / (size_t)pool.nshare;
+        atomic_store_explicit(&pool.share[e].next, from, memory_order_relaxed);
+        pool.share[e].end = end;
+        pool.share[e].chunk = (end - from) / 8 + 1;
+    }
+    if (wake) {
+        size_t n = others;
         pthread_mutex_lock(&pool.lock);
-        pool.busy = pool.nworker - 1;
+        pool.open = 1; /* those who come before the end help */
+        pool.want = n;
         pool.turn++;
-        pthread_cond_broadcast(&pool.wake);
+        n = n > (size_t)pool.awake ? n - (size_t)pool.awake : 0;
+        if (n >= (size_t)pool.nworker / 2) pthread_cond_broadcast(&pool.wake); else while (n--) pthread_cond_signal(&pool.wake);
         pthread_mutex_unlock(&pool.lock);
     }
-    pool_work(&pool.worker[0]);
+    start = now();
+    i = pool_work(&pool.worker[0]);
+    if (i) { uint64_t t = (now() - start) / i + 1; atomic_store(&p->ns[l->index], t > 1000000000 ? 1000000000 : (int)t); }
     pthread_mutex_lock(&pool.lock);
+    pool.open = 0;
+    if (pool.busy) {
+        uint64_t until = now() + 50000;
+        pthread_mutex_unlock(&pool.lock);
+        while (*(int volatile *)&pool.busy && now() < until) {}
+        pthread_mutex_lock(&pool.lock);
+    }
     while (pool.busy) pthread_cond_wait(&pool.idle, &pool.lock);
     pthread_mutex_unlock(&pool.lock);
     e = atomic_load(&pool.error);
@@ -231,10 +349,29 @@ static void cpu_symbols(RCC_State *S) {
 static void cpu_diag(void *user, const char *msg) { text_f(user, "%s\n", msg); }
 
 static void cpu_unbuild(cl_device_id d, NativeProgram *p) {
+    int i;
     (void)d;
     if (!p) return;
     if (p->rcc) RCC_delete(p->rcc);
+    if (p->simd) for (i = 0; i < 3 * p->mod->nkernel; i++) if (p->simd[i].code) munmap(p->simd[i].code, p->simd[i].size);
+    free(p->simd); free(p->globals); free(p->ns);
     free(p->fn); free(p->stack); free(p);
+}
+
+static int simd_build(NativeProgram *p, rh_Module *m, int single) { /* 0 if it can do all kernels */
+    size_t n = rh_globals(m, NULL, 0);
+    int i, left = 0;
+    p->simd = calloc((size_t)m->nkernel * 3 + 1, sizeof *p->simd);
+    if (posix_memalign((void **)&p->globals, 128, n + 128)) p->globals = NULL;
+    if (!p->simd || !p->globals) { free(p->simd); p->simd = NULL; return 1; }
+    memset(p->globals, 0, n + 128);
+    rh_globals(m, p->globals, (uint64_t)(uintptr_t)p->globals);
+    for (i = 0; i < m->nkernel; i++) {
+        if (single) p->simd[3 * i + SIMD_FULL].lanes = p->lanes; /* do not even try */
+        if (simd_get(p, i, SIMD_FULL)) m->kernel[i].wave = p->lanes;
+        else if (!simd_get(p, i, SIMD_ONE)) left++;
+    }
+    return left;
 }
 
 static int cpu_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *log) {
@@ -244,10 +381,13 @@ static int cpu_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *lo
     int i, bad;
     if (!p) return CL_OUT_OF_HOST_MEMORY;
     p->mod = m;
+    p->lanes = d->simd;
     p->fn = calloc((size_t)m->nkernel + 1, sizeof *p->fn);
     p->stack = calloc((size_t)m->nkernel + 1, sizeof *p->stack);
+    p->ns = calloc((size_t)m->nkernel + 1, sizeof *p->ns);
+    if (p->fn && p->stack && p->ns && d->simd && !simd_build(p, m, d->single)) { *out = p; return CL_SUCCESS; }
     p->rcc = RCC_new();
-    if (!p->fn || !p->stack || !p->rcc) { cpu_unbuild(d, p); return CL_OUT_OF_HOST_MEMORY; }
+    if (!p->fn || !p->stack || !p->ns || !p->rcc) { cpu_unbuild(d, p); return CL_OUT_OF_HOST_MEMORY; }
     for (i = 0; i < m->nkernel; i++) {
         const rh_Kernel *k = &m->kernel[i];
         if (k->privsize > 32 << 20) { text_f(log, "error: kernel '%s' uses %d bytes of private memory\n", k->name, k->privsize); cpu_unbuild(d, p); return CL_BUILD_PROGRAM_FAILURE; }
@@ -275,6 +415,7 @@ static int cpu_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *lo
 
 static size_t cpu_maxgroup(cl_device_id d, NativeProgram *p, int k) {
     size_t n = d->maxgroup;
+    if (p->simd && (p->simd[3 * k + SIMD_FULL].fn || p->simd[3 * k + SIMD_ONE].fn)) return n;
     if (p->stack[k] && n > ((size_t)1 << 30) / p->stack[k]) n = ((size_t)1 << 30) / p->stack[k];
     return n ? n : 1;
 }
@@ -295,7 +436,7 @@ static int cpu_fill(cl_device_id d, uint64_t dst, const void *pat, size_t ps, si
     return CL_SUCCESS;
 }
 
-static const DevOps cpu_ops = {cpu_build, cpu_unbuild, cpu_alloc, cpu_free, cpu_write, cpu_read, cpu_copy, cpu_fill, cpu_run, cpu_maxgroup};
+static const DevOps cpu_ops = {cpu_build, cpu_unbuild, cpu_alloc, cpu_free, cpu_write, cpu_read, cpu_copy, cpu_fill, cpu_run, NULL, cpu_maxgroup};
 
 static unsigned long sysnum(const char *path, unsigned long other) { /* the number in a file, with K or M after it */
     FILE *f = fopen(path, "r");
@@ -309,9 +450,9 @@ static unsigned long sysnum(const char *path, unsigned long other) { /* the numb
 
 static int cpu_probe(cl_device_id d) {
     cpu_set_t set;
-    char line[512];
+    char line[8192];
     const char *want = getenv("RHEA_CPU_THREADS");
-    int n = 0;
+    int n = 0, seen = 0;
     FILE *f;
     if (swap_init()) return 0;
     CPU_ZERO(&set);
@@ -331,11 +472,25 @@ static int cpu_probe(cl_device_id d) {
             if (!v || !v[1]) continue;
             v += 2;
             v[strcspn(v, "\n")] = 0;
-            if (!strncmp(line, "model name", 10)) { snprintf(d->name, sizeof d->name, "%.200s", v); break; }
+            if (!strncmp(line, "model name", 10)) { snprintf(d->name, sizeof d->name, "%.200s", v); }
+            if (!strncmp(line, "flags", 5)) { /* what emit_x64.c uses */
+                static const char *const both[] = {"avx2", "fma", "bmi1", "bmi2", "abm"}, *const more[] = {"avx512f", "avx512dq", "avx512bw", "avx512vl", "avx512_vpopcntdq"};
+                const char *off = getenv("RHEA_SIMD");
+                size_t i;
+                d->simd = 16;
+                for (i = 0; i < sizeof more / sizeof *more; i++) if (!strstr(v, more[i])) d->simd = 8;
+                if (off && strstr(off, "avx2")) d->simd = 8;
+                for (i = 0; i < sizeof both / sizeof *both; i++) if (!strstr(v, both[i])) d->simd = 0;
+                if (off && *off == '0') d->simd = 0;
+                d->single = off && strchr(off, '1'); /* "1", "avx2,1" */
+                seen = 1;
+                break;
+            }
             if (!strncmp(line, "vendor_id", 9)) { snprintf(d->vendor, sizeof d->vendor, "%.60s", v); d->vendor_id = !strcmp(v, "AuthenticAMD") ? 0x1022 : !strcmp(v, "GenuineIntel") ? 0x8086 : 0; }
         }
         fclose(f);
     }
+    if (!seen) d->simd = 0;
     d->mhz = (cl_uint)(sysnum("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", 0) / 1000);
     d->cachesize = sysnum("/sys/devices/system/cpu/cpu0/cache/index3/size", 1 << 20);
     d->cacheline = (cl_uint)sysnum("/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size", 64);

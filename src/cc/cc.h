@@ -27,7 +27,7 @@ enum {
     T_ID, T_NUM, T_STR, T_CHR, T_EOF
 };
 
-typedef struct File { struct File *next; const char *name, *buf; int once; } File;
+typedef struct File { struct File *next; const char *name, *buf; int once, fromdisk, dir; } File; /* dir: the number of the directory it was found in + 1 */
 typedef struct Hide { struct Hide *next; Ident *id; } Hide;
 
 struct Tok {
@@ -54,9 +54,9 @@ struct Macro {
     X(uchar) X(ushort) X(uint) X(ulong) \
     X(struct) X(union) X(enum) X(typedef) X(extern) X(static) X(auto) X(register) X(inline) \
     X(const) X(volatile) X(restrict) X(global) X(local) X(constant) X(private) X(kernel) \
-    X(read_only) X(write_only) X(read_write) X(attribute) \
+    X(read_only) X(write_only) X(read_write) X(thread_local) X(typeof) X(alignas) X(attribute) \
     X(if) X(else) X(while) X(do) X(for) X(switch) X(case) X(default) X(break) X(continue) X(goto) X(return) \
-    X(sizeof) X(alignof) X(vec_step) X(vector) /* vector: uchar4 and so on */
+    X(sizeof) X(alignof) X(vec_step) X(static_assert) X(generic) X(asm) X(vector) /* vector: uchar4 and so on */
 #define X(k) K_##k,
 enum { K_NONE, KEYWORDS(X) K_END };
 #undef X
@@ -77,10 +77,10 @@ struct Ident {
 /* ---- types ---- */
 
 enum { VOID, BOOL, CHAR, UCHAR, SHORT, USHORT, INT, UINT, LONG, ULONG, HALF, FLOAT, DOUBLE,
-       PTR, ARRAY, FUNC, STRUCT, VEC };
+       PTR, ARRAY, FUNC, STRUCT, VEC, LDBL /* long double: only declared, never calculated with */ };
 enum { Q_CONST = 1, Q_VOLATILE = 2, Q_RESTRICT = 4 };
 
-typedef struct Field { struct Field *next; Ident *name; Type *ty; int64_t off; Tok *tok; } Field;
+typedef struct Field { struct Field *next; Ident *name; Type *ty; int64_t off; Tok *tok; int bits, pos, isbit; } Field; /* bits from bit pos on, if isbit */
 typedef struct { Field *fields; int64_t size; int align, complete, isunion, packed; Ident *tag; } Rec;
 
 struct Type {
@@ -90,7 +90,7 @@ struct Type {
     Type *base;     /* element, pointee, or result */
     Rec *rec;
     Field *params;  /* functions */
-    int variadic;
+    int variadic;       /* 2: "()", which says nothing */
 };
 
 /* ---- syntax trees ---- */
@@ -104,7 +104,7 @@ enum { /* also IR operations */
 enum {
     N_ICONST = 32, N_FCONST, N_STR, N_VAR, N_DEREF, N_MEMBER, N_SWZ, N_ADDR, N_CAST, N_SPLAT, N_BIN, N_UN, N_LNOT,
     N_LAND, N_LOR, N_COND, N_ASSIGN, N_ASGOP, N_INCDEC, N_COMMA, N_CALL, N_BUILTIN, N_VECLIT, N_COMPLIT,
-    N_PADD, N_PDIFF, N_DECAY, N_BITS, N_CONVERT, N_ZERO,
+    N_PADD, N_PDIFF, N_DECAY, N_BITS, N_CONVERT, N_ZERO, N_FUNC, N_VASTART, N_VAARG, N_BLOCK, N_TRAP,
     S_EXPR, S_IF, S_LOOP, S_SWITCH, S_CASE, S_BREAK, S_CONTINUE, S_GOTO, S_LABEL, S_RETURN, S_BLOCK, S_DECL
 };
 
@@ -120,18 +120,27 @@ struct Node {
     Sym *sym;
     int64_t i;
     double f;
+    int bits, pos;        /* N_MEMBER: a bit-field */
     int label;            /* S_CASE, during code generation */
 };
 
 /* Initial values, flattened: one scalar, vector or structure at an offset. */
-typedef struct Init { struct Init *next; int64_t off; Type *ty; Node *n; } Init;
+typedef struct Init { struct Init *next; int64_t off; Type *ty; Node *n; int bits, pos; } Init;
 
 typedef struct { int64_t off; int global; int64_t add; } Reloc;
-typedef struct { int64_t size; int align, isstr; char *data; Reloc *rel; int nrel, crel, used, out; int64_t at; } Global;
+typedef struct {
+    int64_t size; int align, isstr; char *data; Reloc *rel; int nrel, crel, used, out; int64_t at;
+    /* host programs */
+    const char *name;     /* NULL: none that others can see */
+    uint8_t isfunc, def, isstatic, hidden, tls, readonly, weak;
+    int sym;              /* in the object file */
+    struct Sym *fn;
+} Global;
 
 enum { SY_VAR, SY_FUNC, SY_TYPEDEF, SY_ENUM, SY_LABEL };
 struct Sym {
-    uint8_t kind, isglobal, isstatic, isextern, isparam, addrtaken, iskernel, busy, prelude;
+    uint8_t kind, isglobal, isstatic, isextern, isparam, addrtaken, iskernel, busy, prelude, istls, hidden, weak, queued, isinline, external, defined, tentative;
+    const char *asmname;
     Ident *name;
     Type *ty;
     Tok *tok;
@@ -170,7 +179,12 @@ enum { /* after O_NOT; d is the result, a b c the operands */
     I_ATOM,                                    /* sub: AT_..; address a, operands b, c */
     I_BARRIER, I_FENCE,                        /* imm: flags */
     I_MATH,                                    /* sub: M_.. */
-    I_MULHI, I_CLZ, I_POPC
+    I_MULHI, I_CLZ, I_POPC,
+    /* host programs only */
+    I_ENTRY,                                   /* call[0]: where the arguments arrive */
+    I_TRAP,
+    I_CALL,                                    /* imm: index of the Call */
+    I_FRAME                                    /* address: imm bytes into the registers saved at the entry, or 1 << 20 and more into the arguments on the stack */
 };
 enum { CX_LID, CX_GROUP = 3, CX_LSIZE = 6, CX_NGROUPS = 9, CX_OFFSET = 12, CX_DIM = 15, CX_PRINTF };
 enum { AT_ADD, AT_SUB, AT_XCHG, AT_CAS, AT_MIN, AT_MAX, AT_AND, AT_OR, AT_XOR };
@@ -182,12 +196,20 @@ typedef struct {
 } Ins;
 
 typedef struct { int64_t size; int align; } Slot;
+/* Where the C ABI wants a value: 0 to 5 general registers for arguments, 16 to 23 xmm registers, 32 and more
+   an offset on the stack + 32. For results 0 is rax, 1 rdx, 16 xmm0, 17 xmm1. */
+typedef struct { int r, at; uint8_t ty; } Place;
+typedef struct { Place *arg; int narg, nres, fn, global, nfp; int64_t stack; Place res[2]; } Call; /* fn: a register, or 0 and global + 1 */
 typedef struct {
     const char *name;
     Ins *ins; int nins, cins;
     uint8_t *reg; int nreg, creg;   /* types; register 0 is not used */
     Slot *slot; int nslot, cslot;
     int nlabel;
+    Call *call; int ncall, ccall;   /* host programs */
+    Place ret[2]; int nret;
+    int variadic, global;           /* global: index + 1 */
+    int vagp, vafp, vastack;        /* the places taken by the arguments before "..." */
 } Func;
 
 /* The math functions that a target may have: name, number of operands, and
@@ -237,19 +259,21 @@ struct CC {
     int *ifs; int nifs, cifs;           /* states of open #if groups */
     struct Inc { File *f; int nifs; } inc[64]; int ninc;
     int inprelude;
+    int host;                           /* C for this computer, not OpenCL C */
     int nofuse, nocontract;  /* no x * y + z in one step: in our own functions; in the program */
     void *sattr;                        /* where pd_specs leaves attributes */
 
     /* parser */
     Tok *t;
-    Type *base[DOUBLE + 1], *t_size, *t_str;
-    Bind *bind; int nbind, cbind, level;
+    Type *base[LDBL + 1], *t_size, *t_str;
+    Bind *bind; int nbind, cbind, scope;  /* scope: where the names of the block begin */
     Sym *fn;                            /* the function being parsed */
     Sym *funcs, **funcend;
     int inloop, inswitch;
     Node *sw; Type *swty;
     Global *glob; int nglob, cglob;
     rh_Str *str; int nstr, cstr;
+    Sym **todo; int ntodo, ctodo;       /* functions of the host to generate */
     Sym *externs;                       /* functions of all sources, for linking */
 
     /* code generation */
@@ -257,7 +281,7 @@ struct CC {
     rh_Kernel *k;
     int brk, cont, retlab, retreg;
     Type *retty;
-    int localsize, barrier, printfs;
+    int localsize, barrier, printfs, depth;
 
     Func **fnv; int nfn, cfn;
     rh_Kernel *kern; int nkern, ckern;

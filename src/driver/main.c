@@ -1,14 +1,18 @@
 /* The rhea command. */
 #include "rhcc.h"
+#include "host.h"
+#include "link.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static const char usage[] =
     "usage: rhea [options] file.cl\n"
+    "       rhea [options of cc] file.c ... file.o ... [-c | -shared] -o output   (C for x86-64 Linux)\n"
     "  -E          preprocess only\n"
     "  -emit-c     write the kernels as C, as the CPU device compiles them (default)\n"
     "  -emit-ptx   write the kernels as PTX, for NVIDIA GPUs\n"
+    "  -emit-x64   write the machine code of the kernels for the CPU; -lanes=1 or 16 (AVX-512), 8 (AVX2)\n"
     "  -emit-spirv write a kernel as SPIR-V, for Vulkan (the first one, or that of -kernel NAME)\n"
     "  -march=smN  the GPU to write PTX for (default sm_70)\n"
     "  -fsoft-math use rhea's own math functions on the CPU too\n"
@@ -29,11 +33,12 @@ static char *readfile(const char *path) {
 int main(int argc, char **argv) {
     const char *in = NULL, *out = NULL, *name = NULL, *src;
     char *text, *res = NULL, *log = NULL, *opts = calloc(1, 1);
-    int i, mode = 'c', sm = 70, status = 1;
+    int i, mode = 'c', sm = 70, lanes = 16, status = 1;
     rh_Options o;
     rh_Spirv spv;
     size_t n = 0;
     FILE *f;
+    if (host_wanted(argc, argv)) return host_main(argc, argv);
     memset(&o, 0, sizeof o);
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -42,6 +47,8 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "-E")) mode = 'E';
         else if (!strcmp(a, "-emit-c")) mode = 'c';
         else if (!strcmp(a, "-emit-ptx")) mode = 'p';
+        else if (!strcmp(a, "-emit-x64")) { mode = 'x'; o.simd = o.soft_math = 1; }
+        else if (!strncmp(a, "-lanes=", 7)) lanes = atoi(a + 7);
         else if (!strcmp(a, "-emit-spirv")) mode = 's';
         else if (!strcmp(a, "-kernel") && i + 1 < argc) name = argv[++i];
         else if (!strcmp(a, "-fsoft-math")) o.soft_math = 1;
@@ -67,6 +74,13 @@ int main(int argc, char **argv) {
             for (i = 0; i < m->nkernel && name && strcmp(name, m->kernel[i].name); i++) {}
             if (i == m->nkernel) fputs("rhea: there is no such kernel\n", stderr);
             else if (!rh_emit_spirv(m, i, &t, &spv)) { res = (char *)spv.code; n = spv.n * 4; }
+            rh_free(m);
+        } else if (m && mode == 'x') { /* only the bytes: objdump -D -b binary -m i386:x86-64 */
+            rh_X64 x;
+            rh_globals(m, NULL, 0);
+            for (i = 0; i < m->nkernel; i++) if (!name || !strcmp(name, m->kernel[i].name)) {
+                if (rh_emit_x64(m, i, lanes, 0, lanes == 8, 0, &x)) fprintf(stderr, "rhea: %s: %s\n", m->kernel[i].name, x.why); else { free(res); res = x.code; n = x.n; }
+            }
             rh_free(m);
         } else if (m) { res = mode == 'p' ? rh_emit_ptx(m, sm) : rh_emit_c(m); rh_free(m); }
     }

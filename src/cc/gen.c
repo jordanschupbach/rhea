@@ -7,6 +7,7 @@ typedef struct { /* where a value is kept */
     int as, vol;
     int un;            /* perhaps not aligned: in a packed structure */
     int swz, nswz;     /* a selection of lanes */
+    int bits, pos;     /* a bit-field */
     uint8_t s[16];
 } LV;
 
@@ -15,6 +16,10 @@ static LV g_lval(CC *C, Node *n);
 static LV g_struct(CC *C, Node *n);
 static void g_stmt(CC *C, Node *n);
 static int g_call(CC *C, Node *n);
+static int g_hostcall(CC *C, Node *n);
+static int g_funcaddr(CC *C, Sym *s);
+static void g_vastart(CC *C, Node *n);
+static LV g_vaarg(CC *C, Node *n);
 
 /* ---- instructions ---- */
 
@@ -113,6 +118,12 @@ static void g_storebytes(CC *C, LV l, int mt, int64_t off, int v) {
 
 static int g_load(CC *C, LV l, Type *ty) { /* a scalar or vector */
     int n = ty_lanes(ty), mt = ir_type(ty_elem(ty)->kind), sz = ir_size(mt), i, r;
+    if (l.bits) { /* the unit of its type, without the other bits */
+        int w = sz == 8 ? 64 : 32, s = !ty_isuns(ty->kind);
+        r = g_load1(C, mt, l.as, l.r, l.off, l.vol);
+        if (l.pos + l.bits < w) r = g_op(C, O_SHL, w == 64 ? U64 : U32, r, g_int(C, I32, w - l.pos - l.bits));
+        return g_op(C, O_SHR, w == 64 ? s ? I64 : U64 : s ? I32 : U32, r, g_int(C, I32, w - l.bits));
+    }
     if (l.isreg) {
         if (!l.swz) return l.r;
         if (n == 1) return l.r + l.s[0];
@@ -136,6 +147,15 @@ static int g_load(CC *C, LV l, Type *ty) { /* a scalar or vector */
 
 static void g_store(CC *C, LV l, Type *ty, int v) {
     int n = ty_lanes(ty), mt = ir_type(ty_elem(ty)->kind), sz = ir_size(mt), i;
+    if (l.bits) {
+        int t = sz == 8 ? U64 : U32, m = g_int(C, t, (int64_t)(~(uint64_t)0 >> (64 - l.bits)));
+        int old = g_load1(C, mt, l.as, l.r, l.off, l.vol), others = g_int(C, t, (int64_t)~(~(uint64_t)0 >> (64 - l.bits) << l.pos)); /* one after the other: C has no order for arguments */
+        old = g_op(C, O_AND, t, old, others);
+        v = g_op(C, O_AND, t, v, m);
+        if (l.pos) v = g_op(C, O_SHL, t, v, g_int(C, I32, l.pos));
+        g_store1(C, mt, l.as, l.r, l.off, g_op(C, O_OR, t, old, v), l.vol);
+        return;
+    }
     if (l.isreg && l.swz && n > 1 && v < l.r + 16 && v + n > l.r) { /* v = v.yx */
         int t = g_regs(C, mt, n);
         for (i = 0; i < n; i++) g_mov(C, mt, t + i, v + i);
@@ -154,10 +174,11 @@ static void g_copy(CC *C, LV d, LV s, int64_t size, int align) {
     int w = d.un || s.un ? 1 : align >= 8 ? 8 : align >= 4 ? 4 : align >= 2 ? 2 : 1;
     int64_t i = 0;
     if (size / w > 64) { /* a loop */
-        int n = g_regs(C, I64, 1), l = g_label(C), da = g_addr(C, d, 0), sa = g_addr(C, s, 0), one = g_int(C, I64, w), end = g_int(C, I64, size / w * w);
+        int n = g_regs(C, I64, 1), l = g_label(C), da = g_addr(C, d, 0), sa = g_addr(C, s, 0), one = g_int(C, I64, w), end = g_int(C, I64, size / w * w), to;
         g_ins(C, I_ICONST, I64, n, 0, 0, 0)->u.i = 0;
         g_place(C, l);
-        g_store1(C, mt[w], d.as, g_op(C, O_ADD, U64, da, n), 0, g_load1(C, mt[w], s.as, g_op(C, O_ADD, U64, sa, n), 0, 0), 0);
+        to = g_op(C, O_ADD, U64, da, n);
+        g_store1(C, mt[w], d.as, to, 0, g_load1(C, mt[w], s.as, g_op(C, O_ADD, U64, sa, n), 0, 0), 0);
         g_ins(C, O_ADD, I64, n, n, one, 0)->mt = I64;
         g_br(C, g_cmp(C, O_LT, I64, n, end), l, 1);
         i = size / w * w;
@@ -195,6 +216,7 @@ static void g_zero(CC *C, LV d, int64_t size) {
 static void g_var(CC *C, Sym *s) { /* makes room for a variable of the current function */
     int64_t size = ty_size(C, s->tok, s->ty);
     int al = ty_align(C, s->tok, s->ty);
+    if (s->ty->kind == LDBL) cc_error(C, s->tok, "'long double' is not supported");
     s->reg = s->slot = 0;
     if (s->ty->as == RH_LOCAL) {
         C->localsize = (int)ALIGN(C->localsize, al);
@@ -208,6 +230,7 @@ static LV g_symlv(CC *C, Sym *s, Tok *t) {
     LV l;
     int d;
     if (s->isglobal || s->global) {
+        if (C->host) ph_global(C, s);
         if (!s->global) { /* defined in another source */
             Sym *q;
             for (q = C->externs; q; q = q->next) if (q->name == s->name && q->global && !q->isstatic) break;
@@ -217,7 +240,9 @@ static LV g_symlv(CC *C, Sym *s, Tok *t) {
         C->glob[s->global - 1].used = 1;
         d = g_regs(C, U64, 1);
         g_ins(C, I_GLOBAL, I64, d, 0, 0, 0)->u.i = s->global - 1;
-        return lv_mem(d, RH_CONSTANT);
+        l = lv_mem(d, RH_CONSTANT);
+        if (C->host) l.vol = (s->ty->q & Q_VOLATILE) != 0;
+        return l;
     }
     if (s->ty->as == RH_LOCAL) {
         d = g_regs(C, U64, 1);
@@ -241,6 +266,7 @@ static void g_init(CC *C, Sym *s) {
     for (i = s->init; i; i = i->next) {
         LV p = l;
         p.off += i->off;
+        p.bits = i->bits; p.pos = i->pos;
         p.un = i->off % ty_align(C, s->tok, i->ty) != 0;
         if (i->ty->kind == STRUCT) g_copy(C, p, g_struct(C, i->n), ty_size(C, s->tok, i->ty), ty_align(C, s->tok, i->ty));
         else if (!(i->n->op == N_ICONST && i->n->i == 0 && s->ty->kind >= ARRAY && s->ty->kind != VEC)) g_store(C, p, i->ty, gx(C, i->n));
@@ -327,8 +353,8 @@ static int g_binary(CC *C, int op, Type *ty, int a, Type *bty, int b) { /* opera
         for (i = 0; i < n; i++) {
             if (!i || bstep) {
                 cnt = g_conv(C, b + i, bk, INT);
-                if (!m) m = g_int(C, I32, ir_size(rt) * 8 - 1);
-                cnt = g_op(C, O_AND, I32, cnt, m);
+                if (!m && !C->host) m = g_int(C, I32, ir_size(rt) * 8 - 1);
+                if (!C->host) cnt = g_op(C, O_AND, I32, cnt, m); /* x86 does it */
             }
             g_mov(C, rt, r + i, g_bin1(C, op, k, a + i, cnt));
         }
@@ -351,7 +377,7 @@ static int g_binary(CC *C, int op, Type *ty, int a, Type *bty, int b) { /* opera
 /* Is it better to calculate n always than to jump around it? Only on GPUs, for a
    few steps on scalars without any effect; *cost is how many may be left. */
 static int g_cheap(CC *C, Node *n, int *cost) {
-    if (C->o->target != RH_GPU || n->ty->kind < BOOL || (n->ty->kind > DOUBLE && n->ty->kind != PTR) || --*cost < 0) return 0;
+    if ((C->o->target != RH_GPU && !C->o->simd) || n->ty->kind < BOOL || (n->ty->kind > DOUBLE && n->ty->kind != PTR) || --*cost < 0) return 0;
     switch (n->op) {
     case N_ICONST: case N_FCONST: ++*cost; return 1;
     case N_VAR: ++*cost; return n->sym->reg && !n->sym->slot && !n->sym->global && !n->sym->isglobal && !(n->ty->q & Q_VOLATILE);
@@ -413,6 +439,7 @@ static LV g_lval(CC *C, Node *n) {
     case N_MEMBER:
         l = nd_islval(n->a) ? g_lval(C, n->a) : g_struct(C, n->a);
         l.off += n->i;
+        l.bits = n->bits; l.pos = n->pos;
         if (n->a->ty->rec->packed) l.un = 1;
         l.vol |= (ty->q & Q_VOLATILE) != 0;
         return l;
@@ -449,6 +476,8 @@ static LV g_struct(CC *C, Node *n) { /* a structure: where it is in memory */
         g_place(C, b);
         return l;
     case N_CALL: return lv_mem(g_call(C, n), RH_PRIVATE);
+    case N_VAARG: return g_vaarg(C, n);
+    case N_BLOCK: g_stmt(C, n->a); return g_struct(C, n->b);
     }
     return g_lval(C, n);
 }
@@ -497,12 +526,16 @@ static int g_call(CC *C, Node *n) {
     LV arg[64];
     Node *a;
     int i = 0;
+    if (C->host && !(n->sym && n->sym->isinline && n->sym->body && !n->sym->busy && C->depth < 4 && !n->sym->ty->variadic)) return g_hostcall(C, n);
+    C->depth++;
     for (a = n->a; a; a = a->next, i++) {
         if (i == 64) cc_error(C, n->tok, "too many arguments");
         if (a->ty->kind == STRUCT) arg[i] = g_struct(C, a);
         else { memset(&arg[i], 0, sizeof arg[i]); arg[i].isreg = 1; arg[i].r = gx(C, a); }
     }
-    return g_inline(C, n->tok, n->sym, arg, NULL);
+    i = g_inline(C, n->tok, n->sym, arg, NULL);
+    C->depth--;
+    return i;
 }
 
 static int g_wi(CC *C, int what, int d) { /* a work-item function for dimension d */
@@ -721,7 +754,7 @@ static int g_builtin(CC *C, Node *n) {
    program says FP_CONTRACT OFF. Is n a product that can be used so? */
 static int g_canfuse(CC *C, int op, Node *n, Type *ty) {
     int k = ty_elem(ty)->kind;
-    return C->o->target == RH_GPU && !C->nofuse && !C->nocontract && (op == O_ADD || op == O_SUB) && (k == FLOAT || k == DOUBLE)
+    return (C->o->target == RH_GPU || C->o->simd) && !C->nofuse && !C->nocontract && (op == O_ADD || op == O_SUB) && (k == FLOAT || k == DOUBLE)
         && n->op == N_BIN && n->sub == O_MUL && ty_lanes(n->ty) == ty_lanes(ty) && ty_elem(n->ty)->kind == k && ty_same(n->a->ty, n->b->ty, 0);
 }
 static int g_fused(CC *C, Type *ty, int x, int y, int z, int negx, int negz) { /* +-x * y +- z */
@@ -733,6 +766,7 @@ static int g_fused(CC *C, Type *ty, int x, int y, int z, int negx, int negz) { /
 static int gx(CC *C, Node *n) { /* the value of n: its first register */
     int a, b, r, i, lanes, k, t;
     LV l;
+    if (n->ty->kind == LDBL) cc_error(C, n->tok, "'long double' is not supported");
     if (n->ty->kind == STRUCT && n->op != N_CALL) { l = g_struct(C, n); return g_addr(C, l, 0); }
     switch (n->op) {
     case N_ICONST: return g_int(C, ir_type(n->ty->kind), n->i);
@@ -743,6 +777,11 @@ static int gx(CC *C, Node *n) { /* the value of n: its first register */
         return g_load(C, l, n->ty);
     case N_DECAY: return g_addr(C, nd_islval(n->a) ? g_lval(C, n->a) : g_struct(C, n->a), 0);
     case N_ADDR: l = g_lval(C, n->a); return g_addr(C, l, l.swz ? ir_size(ir_type(ty_elem(n->a->ty)->kind)) : 0);
+    case N_FUNC: return g_funcaddr(C, n->sym);
+    case N_VASTART: g_vastart(C, n); return 0;
+    case N_VAARG: l = g_vaarg(C, n); return g_load(C, l, n->ty);
+    case N_BLOCK: g_stmt(C, n->a); return n->b ? gx(C, n->b) : 0;
+    case N_TRAP: g_ins(C, I_TRAP, 0, 0, 0, 0, 0); return 0;
     case N_CAST: a = gx(C, n->a); return n->ty->kind == VOID ? 0 : g_conv(C, a, n->a->ty->kind, n->ty->kind);
     case N_CONVERT:
         a = gx(C, n->a);
@@ -804,7 +843,7 @@ static int gx(CC *C, Node *n) { /* the value of n: its first register */
     case N_LNOT: case N_LAND: case N_LOR: {
         int f = g_label(C);
         r = g_regs(C, I32, 1);
-        if (n->op == N_LNOT) return g_cmp(C, O_EQ, I32, gx(C, n->a), g_int(C, I32, 0));
+        if (n->op == N_LNOT) { a = gx(C, n->a); return g_cmp(C, O_EQ, I32, a, g_int(C, I32, 0)); }
         if (g_both(C, n)) { a = g_truth(C, n->a); return g_op(C, n->op == N_LAND ? O_AND : O_OR, I32, a, g_truth(C, n->b)); }
         g_ins(C, I_ICONST, I32, r, 0, 0, 0)->u.i = 0;
         g_branch(C, n, f, 0);
@@ -850,7 +889,7 @@ static int gx(CC *C, Node *n) { /* the value of n: its first register */
         b = gx(C, n->b);
         l = g_lval(C, n->a);
         g_store(C, l, n->ty, b);
-        return b;
+        return l.bits ? g_load(C, l, n->ty) : b;
     case N_ASGOP: {
         Type *ct = n->cty;
         if (ty_same(ct, n->ty, 0) && g_canfuse(C, n->sub, n->b, ct)) {
@@ -870,7 +909,7 @@ static int gx(CC *C, Node *n) { /* the value of n: its first register */
             if (n->ty->kind != VEC) r = g_conv(C, r, ct->kind, n->ty->kind);
         }
         g_store(C, l, n->ty, r);
-        return r;
+        return l.bits ? g_load(C, l, n->ty) : r;
     }
     case N_INCDEC: { /* after the value is taken */
         int one, v;

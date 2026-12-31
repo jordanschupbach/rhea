@@ -3,11 +3,30 @@
 
 typedef void (CL_CALLBACK *EventFn)(cl_event, cl_int, void *);
 
-static void queue_drop(cl_command_queue q) { /* the thread of the queue frees it */
+static _Thread_local int in_queue; /* this is the thread of a queue */
+static int ending;                  /* queues whose thread is at its end, or soon */
+
+/* Waits for the thread of a queue while cond holds. That thread needs only a moment, unless a
+   callback in it waits for us in turn: so not for ever. The lock is held. */
+#define A_MOMENT(cond) do { \
+        struct timespec until_; \
+        clock_gettime(CLOCK_REALTIME, &until_); \
+        until_.tv_sec++; \
+        while ((cond) && !pthread_cond_timedwait(&Gcond, &G, &until_)) {} \
+    } while (0)
+
+/* The thread of the queue frees it, and with it often the last reference to the context, which
+   closes the device. So we wait for that, or it could still be at it when the program ends. */
+static void queue_drop(cl_command_queue q) {
+    int idle;
     if (atomic_fetch_sub(&q->hold, 1) > 1) return;
     pthread_mutex_lock(&G);
+    idle = !q->head && !q->running;
     q->stop = 1;
+    q->counted = idle;
+    ending += idle;
     pthread_cond_broadcast(&Gcond);
+    if (idle && !in_queue) A_MOMENT(ending);
     pthread_mutex_unlock(&G);
 }
 
@@ -54,7 +73,7 @@ static void event_status(cl_event e, cl_int s) {
     if (s >= 0) { cl_ulong t = now(), *v = &e->time[CL_QUEUED - s]; if (!*v) *v = t; }
     else { int i; for (i = 1; i < 4; i++) if (!e->time[i]) e->time[i] = now(); }
     for (p = &e->cb; (b = *p) != NULL;) if (s <= b->type) { *p = b->next; b->next = NULL; *end = b; end = &b->next; } else p = &b->next;
-    pthread_cond_broadcast(&Gcond);
+    if (s <= CL_COMPLETE) pthread_cond_broadcast(&Gcond); /* nobody waits for less */
     pthread_mutex_unlock(&G);
     while ((b = run) != NULL) { run = b->next; ((EventFn)b->fn)(e, s < 0 ? s : b->type, b->user); free(b); }
 }
@@ -69,15 +88,31 @@ static int event_ready(cl_event e, cl_int *failed) {
 }
 
 static cl_int command_run(cl_event e);
+static cl_int prepare_kernel(cl_event e, cl_device_id d);
+
+/* Waiting for something short: looks for a while, without the lock, before the thread sleeps. */
+#define SPIN(cond) do { cl_ulong until_ = now() + 30000; while ((cond) && now() < until_) {} } while (0)
+
+/* Can e be sent to the device together with what comes before it in the same queue? */
+static int event_joins(cl_command_queue q, cl_event e) {
+    cl_uint i;
+    if (!e->launch || e->launch->print || !e->launch->native) return 0;
+    for (i = 0; i < e->nwait; i++) if (e->wait[i]->status > CL_COMPLETE ? e->wait[i]->queue != q : e->wait[i]->status < 0) return 0;
+    return 1;
+}
 
 static void *queue_main(void *arg) {
     cl_command_queue q = arg;
     cl_context c = q->ctx;
+    int counted;
     int ooo = (q->props & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) != 0;
+    in_queue = 1;
     pthread_mutex_lock(&G);
     for (;;) {
-        cl_event e, *p;
+        cl_event e, *p, more[RUNS];
+        Launch *l[RUNS];
         cl_int s = CL_SUCCESS;
+        int n = 1, i;
         for (p = &q->head; (e = *p) != NULL; p = &e->next) {
             if ((!e->all || e == q->head) && event_ready(e, &s)) break;
             s = CL_SUCCESS;
@@ -85,32 +120,48 @@ static void *queue_main(void *arg) {
         }
         if (!e) {
             if (q->stop && !q->head) break;
+            if (!q->head) { /* the next command often comes at once */
+                pthread_mutex_unlock(&G);
+                SPIN(!*(cl_event volatile *)&q->head && !*(int volatile *)&q->stop);
+                pthread_mutex_lock(&G);
+                if (q->head || q->stop) continue;
+            }
             pthread_cond_wait(&Gcond, &G);
             continue;
         }
         if (!(*p = e->next)) q->tail = p;
-        q->running = e;
+        q->running = more[0] = e;
+        if (!s && !ooo && !(q->props & CL_QUEUE_PROFILING_ENABLE) && q->dev->ops->runs && event_joins(q, e)) /* all that wait already */
+            while (n < RUNS && q->head && event_joins(q, q->head)) { more[n] = q->head; if (!(q->head = more[n++]->next)) q->tail = &q->head; }
         pthread_mutex_unlock(&G);
         if (!s) {
-            event_status(e, CL_SUBMITTED);
-            event_status(e, CL_RUNNING);
-            s = command_run(e);
+            for (i = 0; i < n; i++) { event_status(more[i], CL_SUBMITTED); event_status(more[i], CL_RUNNING); l[i] = more[i]->launch; }
+            if (n > 1) { for (i = 0; i < n && !s; i++) s = prepare_kernel(more[i], q->dev); if (!s) s = q->dev->ops->runs(q->dev, l, n); }
+            else s = command_run(e);
         }
         if (s > 0) s = -9999;
-        event_cleanup(e);
-        event_status(e, s);
+        pthread_mutex_lock(&G);
+        q->late = 1;
+        pthread_mutex_unlock(&G);
+        for (i = 0; i < n; i++) { event_cleanup(more[i]); event_status(more[i], s); }
+        for (i = 0; i < n; i++) rhea_clReleaseEvent(more[i]);
         pthread_mutex_lock(&G);
         q->running = NULL;
+        q->late = 0;
         pthread_cond_broadcast(&Gcond);
-        pthread_mutex_unlock(&G);
-        rhea_clReleaseEvent(e);
-        pthread_mutex_lock(&G);
     }
+    counted = q->counted;
     pthread_mutex_unlock(&G);
     q->magic = 0;
     free(q->propv);
     free(q);
     rhea_clReleaseContext(c);
+    if (counted) {
+        pthread_mutex_lock(&G);
+        ending--;
+        pthread_cond_broadcast(&Gcond);
+        pthread_mutex_unlock(&G);
+    }
     return NULL;
 }
 
@@ -160,6 +211,11 @@ API(cl_int, clRetainCommandQueue, (cl_command_queue q)) { if (!ISOBJ(q, MAGIC_QU
 API(cl_int, clReleaseCommandQueue, (cl_command_queue q)) {
     if (!ISOBJ(q, MAGIC_QUEUE)) return CL_INVALID_COMMAND_QUEUE;
     if (atomic_fetch_sub(&q->ref, 1) > 1) return CL_SUCCESS;
+    if (!in_queue) { /* its last command may be complete, but not yet put away */
+        pthread_mutex_lock(&G);
+        A_MOMENT(!q->head && q->running && q->late);
+        pthread_mutex_unlock(&G);
+    }
     queue_drop(q);
     return CL_SUCCESS;
 }
@@ -314,6 +370,9 @@ static cl_int cmd_submit(cl_event e, cl_bool blocking, cl_event *out) { /* e bel
     q->tail = &e->next;
     pthread_cond_broadcast(&Gcond);
     if (!blocking) { pthread_mutex_unlock(&G); return CL_SUCCESS; }
+    pthread_mutex_unlock(&G);
+    SPIN(*(cl_int volatile *)&e->status > CL_COMPLETE);
+    pthread_mutex_lock(&G);
     while (e->status > CL_COMPLETE) pthread_cond_wait(&Gcond, &G);
     s = e->status;
     pthread_mutex_unlock(&G);
@@ -327,6 +386,7 @@ static cl_int cmd_submit(cl_event e, cl_bool blocking, cl_event *out) { /* e bel
 API(cl_int, clFlush, (cl_command_queue q)) { return ISOBJ(q, MAGIC_QUEUE) ? CL_SUCCESS : CL_INVALID_COMMAND_QUEUE; }
 API(cl_int, clFinish, (cl_command_queue q)) {
     if (!ISOBJ(q, MAGIC_QUEUE)) return CL_INVALID_COMMAND_QUEUE;
+    SPIN(*(cl_event volatile *)&q->head || *(cl_event volatile *)&q->running);
     pthread_mutex_lock(&G);
     while (q->head || q->running) pthread_cond_wait(&Gcond, &G);
     pthread_mutex_unlock(&G);
@@ -646,7 +706,7 @@ API(cl_int, clGetKernelSuggestedLocalWorkSizeKHR, (cl_command_queue q, cl_kernel
 
 /* ---- execution, on the thread of the queue ---- */
 
-static cl_int run_kernel(cl_event e, cl_device_id d) {
+static cl_int prepare_kernel(cl_event e, cl_device_id d) { /* gives the buffers their places on the device, and writes the addresses */
     Launch *l = e->launch;
     const rh_Kernel *k = l->k;
     size_t *off = calloc((size_t)k->nparam + 1, sizeof *off);
@@ -677,7 +737,13 @@ static cl_int run_kernel(cl_event e, cl_device_id d) {
     h.printf_buf = (uint64_t)(uintptr_t)l->print; /* devices with their own memory replace it */
     memcpy(l->block + k->argsize, &h, sizeof h);
     if (l->print) { uint32_t v[2]; v[0] = 8; v[1] = (uint32_t)l->printsize; memcpy(l->print, v, 8); }
-    s = d->ops->run(d, l);
+    return CL_SUCCESS;
+}
+
+static cl_int run_kernel(cl_event e, cl_device_id d) {
+    Launch *l = e->launch;
+    cl_int s = prepare_kernel(e, d);
+    if (!s) s = d->ops->run(d, l);
     if (!s && l->print) print_buffer(l);
     if (!s && l->end) {
         pthread_mutex_lock(&G);

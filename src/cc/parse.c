@@ -4,9 +4,19 @@ static Node *px_assign(CC *C);
 static Node *px_expr(CC *C);
 static Node *px_unary(CC *C);
 static Type *pd_specs(CC *C, int *storage, int *flags);
+static Type *pd_typename(CC *C);
 static Type *pd_declarator(CC *C, Type *ty, Tok **name, Sym **params);
 static Node *bi_call(CC *C, Tok *t, Node *args, int nargs);
 static int bi_find(CC *C, Ident *id);
+static Node *ps_block(CC *C);
+static Node *ph_call(CC *C, Tok *t, Node *fn);
+static Node *ph_generic(CC *C);
+static Node *ph_name(CC *C, Tok *t, Sym *s);
+static Node *ph_block(CC *C);
+static Node *ph_declare(CC *C, int local);
+static void ph_assert(CC *C);
+static void ph_define(CC *C, Sym *s);
+static int ph_global(CC *C, Sym *s);
 
 /* ---- tokens ---- */
 
@@ -35,6 +45,7 @@ static Node *num_parse(CC *C, Tok *t) {
         int k = C->fp32const ? FLOAT : DOUBLE;
         if (*e == 'f' || *e == 'F') { k = FLOAT; d = strtof(s, &e); e++; }
         else if (k == FLOAT) d = strtof(s, &e);
+        else if (C->host && (*e == 'l' || *e == 'L')) e++; /* long double: only as precise as double */
         if (*e) cc_error(C, t, "'%s' is not a number", s);
         return nd_flo(C, t, C->base[k], d);
     }
@@ -93,12 +104,12 @@ static Node *px_string(CC *C) { /* joins neighbours */
         const char *s = C->t->s + 1, *e = C->t->s + C->t->len - 1;
         while (s < e) { char c = (char)chr_escape(&s, e); buf_put(&b, &c, 1); }
     }
-    ty = ty_new(C, ARRAY, ty_qual(C, C->base[CHAR], Q_CONST, RH_CONSTANT));
-    ty->as = RH_CONSTANT;
+    ty = ty_new(C, ARRAY, C->host ? C->base[CHAR] : ty_qual(C, C->base[CHAR], Q_CONST, RH_CONSTANT));
+    if (!C->host) ty->as = RH_CONSTANT;
     ty->len = (int64_t)b.n + 1;
     n = nd_new(C, N_STR, t, ty, NULL, NULL);
     n->i = glob_new(C, ty->len, 1) - 1;
-    C->glob[n->i].isstr = 1;
+    C->glob[n->i].isstr = C->glob[n->i].def = C->glob[n->i].isstatic = 1;
     memcpy(C->glob[n->i].data, b.p, b.n);
     free(b.p);
     return n;
@@ -141,9 +152,9 @@ static Sym *sym_new(CC *C, int kind, Tok *t, Type *ty) {
 
 /* ---- types ---- */
 
-enum { ST_TYPEDEF = 1, ST_EXTERN = 2, ST_STATIC = 4, ST_KERNEL = 8, ST_INLINE = 16 };
+enum { ST_TYPEDEF = 1, ST_EXTERN = 2, ST_STATIC = 4, ST_KERNEL = 8, ST_INLINE = 16, ST_TLS = 32 };
 
-typedef struct { int packed, align; int reqd[3], hint[3]; Buf text; } Attr;
+typedef struct { int packed, align; int reqd[3], hint[3]; Buf text; int hidden, weak, gnuinline; const char *asmname; } Attr;
 
 static int64_t px_const(CC *C) { /* a constant integer expression */
     Tok *t = C->t;
@@ -175,7 +186,16 @@ static void pd_attr(CC *C, Attr *a) { /* any number of __attribute__((..)) */
                     for (i = 0; i < 3; i++) (n[0] == 'r' ? a->reqd : a->hint)[i] = (int)v[i];
                     buf_f(&a->text, "%s%s(%d,%d,%d)", a->text.n ? " " : "", n, (int)v[0], (int)v[1], (int)v[2]);
                 }
-            } else if (C->t->k == '(') {
+            } else if (C->host && !strcmp(n, "visibility")) {
+                expect(C, '(');
+                a->hidden = pp_is(C->t, "\"hidden\"") || pp_is(C->t, "\"internal\"");
+                next(C);
+                expect(C, ')');
+            } else if (C->host && !strcmp(n, "weak")) a->weak = 1;
+            else if (C->host && !strcmp(n, "gnu_inline")) a->gnuinline = 1;
+            else if (C->host && (!strcmp(n, "alias") || !strcmp(n, "constructor") || !strcmp(n, "destructor") || !strcmp(n, "cleanup") || !strcmp(n, "ifunc") || !strcmp(n, "vector_size") || !strcmp(n, "section") || !strcmp(n, "ms_abi")))
+                cc_error(C, t, "the attribute '%s' is not supported", n);
+            else if (C->t->k == '(') {
                 Buf b = {0};
                 for (depth = 0;; next(C)) {
                     if (C->t->k == T_EOF) cc_error(C, t, "attribute without end");
@@ -244,10 +264,13 @@ static Type *pd_struct(CC *C, int isunion) {
     r = ty->rec;
     if (accept(C, '{')) {
         Field **end = &r->fields, *f;
-        int64_t off = 0;
+        int64_t off = 0, used = 0;
         while (C->t->k != '}') {
             int st = 0, fl = 0;
-            Type *base = pd_specs(C, &st, &fl);
+            Type *base;
+            if (kw(C->t) == K_static_assert) { ph_assert(C); continue; }
+            if (C->host && accept(C, ';')) continue;
+            base = pd_specs(C, &st, &fl);
             if (C->t->k == ';' && base->kind == STRUCT) { /* unnamed member */
                 f = NEW(C, Field);
                 f->ty = base;
@@ -258,15 +281,25 @@ static Type *pd_struct(CC *C, int isunion) {
                 Tok *name = NULL;
                 Attr fa = {0};
                 Type *t = pd_declarator(C, base, &name, NULL);
-                if (!name) cc_error(C, C->t, "expected a member name");
+                Tok *here = name ? name : C->t;
+                int bits = 0, isbit = 0;
+                if (C->host && accept(C, ':')) {
+                    int64_t w = px_const(C);
+                    if (!ty_isint(t) || w < 0 || w > (t->kind == BOOL ? 1 : ty_bits(t)) || (!w && name)) cc_error(C, here, "invalid bit-field");
+                    isbit = 1; bits = (int)w;
+                }
+                if (!name && !isbit) cc_error(C, C->t, "expected a member name");
                 if (C->t->k == ':') cc_error(C, C->t, "bit-fields are not supported");
+                if (t->kind == FUNC) cc_error(C, here, "a member cannot be a function");
                 pd_attr(C, &fa);
                 if (t->as) cc_error(C, name, "a member cannot have an address space");
                 if (fa.align) { Type *n = NEW(C, Type); *n = *t; n->align = fa.align; t = n; }
                 f = NEW(C, Field);
-                f->name = name->id;
+                f->name = name ? name->id : NULL;
                 f->ty = t;
-                f->tok = name;
+                f->tok = here;
+                f->bits = bits;
+                f->isbit = isbit;
                 *end = f; end = &f->next;
                 if (!accept(C, ',')) break;
             }
@@ -277,12 +310,27 @@ static Type *pd_struct(CC *C, int isunion) {
         r->packed = a.packed;
         for (f = r->fields; f; f = f->next) {
             int al = a.packed && !f->ty->align ? 1 : ty_align(C, f->tok, f->ty);
-            int64_t sz = ty_size(C, f->tok, f->ty);
+            int64_t sz;
+            if (f->ty->kind == ARRAY && f->ty->len < 0 && C->host && !f->next && !isunion) { f->off = ALIGN(off, al); if (al > r->align) r->align = al; r->size = f->off; break; } /* int a[]; at the end */
+            sz = ty_size(C, f->tok, f->ty);
+            if (f->isbit) { /* in the unit of its type at whose bits it fits */
+                int64_t bit = isunion ? 0 : used, w = sz * 8;
+                if (a.packed && bit % w + f->bits > w) cc_error(C, f->tok, "a bit-field that crosses units of a packed structure is not supported");
+                if (!f->bits || bit % w + f->bits > w) bit = ALIGN(bit, w);
+                f->off = bit / w * sz;
+                f->pos = (int)(bit % w);
+                bit += f->bits;
+                if (f->name && al > r->align) r->align = al;
+                if (!isunion) { used = bit; off = (bit + 7) / 8; if (off > r->size) r->size = off; }
+                else if ((bit + 7) / 8 > r->size) r->size = (bit + 7) / 8;
+                continue;
+            }
             f->off = isunion ? 0 : ALIGN(off, al);
             if (al > r->align) r->align = al;
             if (isunion) { if (sz > r->size) r->size = sz; }
-            else off = r->size = f->off + sz;
+            else { off = r->size = f->off + sz; used = off * 8; }
         }
+        for (end = &r->fields; (f = *end) != NULL;) if (f->isbit && !f->name) *end = f->next; else end = &f->next; /* only room */
         if (a.align > r->align) r->align = a.align;
         r->size = ALIGN(r->size, r->align);
         r->complete = 1;
@@ -297,20 +345,26 @@ static Type *pd_enum(CC *C) {
     pd_attr(C, &a);
     if (C->t->k == T_ID) { tag = C->t->id; next(C); }
     if (accept(C, '{')) {
-        int64_t v = 0;
+        int64_t v = 0, lo = 0, hi = 0;
         while (C->t->k != '}') {
             Sym *s;
             if (C->t->k != T_ID) cc_error(C, C->t, "expected a name");
             s = sym_new(C, SY_ENUM, C->t, C->base[INT]);
             next(C);
             if (accept(C, '=')) v = px_const(C);
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+            if (C->host && v != (int32_t)v) s->ty = C->base[v == (uint32_t)v ? UINT : LONG];
             s->val = v++;
             sc_bind(C, 0, s->name, s);
             if (!accept(C, ',')) break;
         }
         expect(C, '}');
+        pd_attr(C, &a);
+        if (C->host && (hi > INT32_MAX || lo < INT32_MIN)) { Type *t = C->base[lo < 0 || hi > UINT32_MAX ? LONG : UINT]; if (tag) sc_bind(C, 1, tag, t); return t; }
         if (tag) sc_bind(C, 1, tag, C->base[INT]);
     } else if (!tag || !tag->tag) cc_error(C, at, "unknown enumeration");
+    else return tag->tag;
     return C->base[INT];
 }
 
@@ -326,6 +380,17 @@ static Type *pd_specs(CC *C, int *storage, int *flags) {
         k = kw(t);
         if (pd_qual(C, &q, &as)) { any = 1; continue; }
         if (k == K_attribute) { pd_attr(C, attr); continue; }
+        if (k == K_thread_local) { *storage |= ST_TLS; next(C); continue; }
+        if (k == K_alignas) {
+            int64_t al;
+            next(C);
+            expect(C, '(');
+            if (isspec(C, C->t)) { Type *of = pd_typename(C); al = ty_align(C, t, of); } else al = px_const(C);
+            expect(C, ')');
+            if (al < 0 || al & (al - 1)) cc_error(C, t, "an alignment is a power of 2");
+            if (al > attr->align) attr->align = (int)al;
+            continue;
+        }
         if (k == K_typedef || k == K_extern || k == K_static || k == K_kernel || k == K_inline || k == K_auto || k == K_register) {
             *storage |= k == K_typedef ? ST_TYPEDEF : k == K_extern ? ST_EXTERN : k == K_static ? ST_STATIC : k == K_kernel ? ST_KERNEL : k == K_inline ? ST_INLINE : 0;
             next(C);
@@ -333,7 +398,7 @@ static Type *pd_specs(CC *C, int *storage, int *flags) {
             continue;
         }
         if (k == K_signed || k == K_unsigned) { if (ty || sign) cc_error(C, t, "invalid type"); sign = k; next(C); continue; }
-        if (k == K_long) { if (ty || (base && base != K_int) || ++nlong > 2) cc_error(C, t, "invalid type"); next(C); continue; }
+        if (k == K_long) { if (ty || (base && base != K_int && !(base == K_double && C->host)) || ++nlong > 2) cc_error(C, t, "invalid type"); next(C); continue; }
         if (k == K_short || k == K_int || k == K_char || k == K_void || k == K_bool || k == K_float || k == K_double || k == K_half) {
             if (ty || (base && !((base == K_int && k == K_short) || (base == K_short && k == K_int)))) cc_error(C, t, "invalid type");
             if (!(base == K_short && k == K_int)) base = k;
@@ -341,6 +406,13 @@ static Type *pd_specs(CC *C, int *storage, int *flags) {
             continue;
         }
         if (ty || sign || base || nlong) break;
+        if (k == K_typeof) {
+            next(C);
+            expect(C, '(');
+            if (isspec(C, C->t)) ty = pd_typename(C); else ty = px_expr(C)->ty;
+            expect(C, ')');
+            continue;
+        }
         if (k == K_vector) { ty = ty_vec(C, t->id->vkind, t->id->vlen); next(C); continue; }
         if (k == K_struct || k == K_union) { next(C); ty = pd_struct(C, k == K_union); continue; }
         if (k == K_enum) { next(C); ty = pd_enum(C); continue; }
@@ -360,10 +432,10 @@ static Type *pd_specs(CC *C, int *storage, int *flags) {
         if (base == K_void) k = VOID;
         else if (base == K_bool) k = BOOL;
         else if (base == K_float) k = FLOAT;
-        else if (base == K_double) k = DOUBLE;
+        else if (base == K_double) k = nlong ? LDBL : DOUBLE;
         else if (base == K_half) k = HALF;
         else if (sign == K_unsigned) k++;
-        if (sign && (k == VOID || k == BOOL || k >= HALF)) cc_error(C, at, "invalid type");
+        if ((sign && (k == VOID || k == BOOL || k >= HALF)) || (nlong > 1 && k == LDBL) || (nlong && k == FLOAT)) cc_error(C, at, "invalid type");
         ty = C->base[k];
     }
     if (as >= 0 && ty->as && ty->as != as) cc_error(C, at, "two different address spaces");
@@ -387,7 +459,7 @@ static Type *pd_suffix(CC *C, Type *ty, Sym **params) {
         int64_t n = -1;
         Tok *at = C->t;
         Type *a;
-        while (kw(C->t) == K_static || kw(C->t) == K_const) next(C);
+        while (kw(C->t) == K_static || kw(C->t) == K_const || kw(C->t) == K_restrict) next(C);
         if (C->t->k != ']') {
             Node *e = nd_rval(C, px_assign(C));
             if (e->op != N_ICONST) cc_error(C, at, "the size of an array must be constant");
@@ -408,6 +480,7 @@ static Type *pd_suffix(CC *C, Type *ty, Sym **params) {
         Field **end = &f->params;
         Sym **send = params;
         if (params) *params = NULL;
+        if (C->host && C->t->k == ')') f->variadic = 2;
         if (kw(C->t) == K_void && peek(C)->k == ')') next(C);
         while (C->t->k != ')') {
             int st = 0, fl = 0;
@@ -420,7 +493,7 @@ static Type *pd_suffix(CC *C, Type *ty, Sym **params) {
             pd_attr(C, &a);
             free(a.text.p);
             if (t->kind == ARRAY) t = ty_ptr(C, t->base);
-            if (t->kind == FUNC) cc_error(C, at, "function pointers are not allowed");
+            if (t->kind == FUNC) { if (!C->host) cc_error(C, at, "function pointers are not allowed"); t = ty_ptr(C, t); }
             if (t->kind == VOID) cc_error(C, at, "a parameter cannot be void");
             p = NEW(C, Field);
             p->ty = t;
@@ -443,7 +516,7 @@ static Type *pd_declarator(CC *C, Type *ty, Tok **name, Sym **params) {
         int q = 0, as = -1;
         next(C);
         ty = ty_ptr(C, ty);
-        while (pd_qual(C, &q, &as)) {}
+        while (pd_qual(C, &q, &as) || (C->host && kw(C->t) == K_attribute)) if (kw(C->t) == K_attribute) { Attr a = {0}; pd_attr(C, &a); free(a.text.p); }
         ty = ty_qual(C, ty, q, as > 0 ? as : 0);
     }
     if (C->t->k == '(' && !isspec(C, peek(C)) && peek(C)->k != ')') {
@@ -461,11 +534,12 @@ static Type *pd_declarator(CC *C, Type *ty, Tok **name, Sym **params) {
 
 /* ---- initializers ---- */
 
-typedef struct { Init *head, **end; Node *pend; int64_t max; } InitList;
+typedef struct { Init *head, **end; Node *pend; int64_t max; Field *bit; } InitList; /* bit: the next value is for this bit-field */
 
 static void in_add(CC *C, InitList *l, int64_t off, Type *ty, Node *n) {
     Init *i = NEW(C, Init);
     i->off = off;
+    if (l->bit) { i->bits = l->bit->bits; i->pos = l->bit->pos; l->bit = NULL; }
     i->ty = ty_plain(C, ty);
     i->n = nd_conv(C, n->tok, n, ty, "initializer");
     *l->end = i;
@@ -485,6 +559,7 @@ static int in_string(CC *C, InitList *l, Type *ty, int64_t off) { /* a string fo
 }
 
 static void in_item(CC *C, InitList *l, Type *ty, int64_t off);
+static Field *fld_find(Rec *r, Ident *id, int64_t *off);
 
 static void in_designated(CC *C, InitList *l, Type *ty, int64_t off, int64_t *idx, Field **fld) {
     int first = 1;
@@ -499,13 +574,19 @@ static void in_designated(CC *C, InitList *l, Type *ty, int64_t off, int64_t *id
             ty = ty->base;
             off += i * ty_size(C, t, ty);
         } else {
-            Field *f = ty->kind == STRUCT ? ty->rec->fields : NULL;
-            while (f && f->name != C->t->id) f = f->next;
-            if (!f) cc_error(C, C->t, "no such member");
+            Field *f;
+            do { /* perhaps in an unnamed member */
+                int64_t o = 0;
+                f = ty->kind == STRUCT ? ty->rec->fields : NULL;
+                while (f && f->name != C->t->id && (f->name || !fld_find(f->ty->rec, C->t->id, &o))) f = f->next;
+                if (!f) cc_error(C, C->t, "no such member");
+                if (first) *fld = f;
+                first = 0;
+                ty = f->ty;
+                off += f->off;
+            } while (!f->name);
             next(C);
-            if (first) *fld = f;
-            ty = f->ty;
-            off += f->off;
+            l->bit = f->isbit ? f : NULL;
         }
         first = 0;
     }
@@ -533,10 +614,11 @@ static void in_braces(CC *C, InitList *l, Type *ty, int64_t off) {
         l->max = max;
     } else if (ty->kind == STRUCT) {
         ty_size(C, at, ty);
-        for (f = ty->rec->fields; C->t->k != '}'; f = f->next) {
+        for (f = ty->rec->fields; C->t->k != '}'; f = f ? f->next : NULL) {
             if (C->t->k == '.') in_designated(C, l, ty, off, &i, &f);
             else {
                 if (!f) cc_error(C, C->t, "too many initial values");
+                l->bit = f->isbit ? f : NULL;
                 in_item(C, l, f->ty, off + f->off);
             }
             if (!accept(C, ',')) break;
@@ -580,7 +662,7 @@ static void in_item(CC *C, InitList *l, Type *ty, int64_t off) {
                 if (k == '}' || k == '.' || k == '[') break;
                 next(C);
             }
-            if (f) { in_item(C, l, f->ty, off + f->off); f = ty->rec->isunion ? NULL : f->next; }
+            if (f) { l->bit = f->isbit ? f : NULL; in_item(C, l, f->ty, off + f->off); f = ty->rec->isunion ? NULL : f->next; }
             else in_item(C, l, ty->base, off + i * sz);
         }
         return;
@@ -611,12 +693,17 @@ static Init *in_parse(CC *C, Type **pty) { /* completes arrays of unknown size *
 
 typedef struct { int kind, global; int64_t i; double f; } Val; /* kind of type; global: index + 1 of what i is relative to */
 
+static int ev_lanes(CC *C, Node *n, Val *v);
 static int ev_addr(CC *C, Node *n, Val *v) { /* the address of an lvalue */
     switch (n->op) {
     case N_STR: v->global = (int)n->i + 1; v->i = 0; return 1;
-    case N_VAR: if (!n->sym->global) return 0; v->global = n->sym->global; v->i = 0; return 1;
+    case N_FUNC: v->global = ph_global(C, n->sym); v->i = 0; return 1;
+    case N_VAR: if (C->host && n->sym->isglobal && !n->sym->istls) ph_global(C, n->sym);
+        if (!n->sym->global) return 0;
+        v->global = n->sym->global; v->i = 0; return 1;
     case N_MEMBER: if (!ev_addr(C, n->a, v)) return 0; v->i += n->i; return 1;
     case N_DEREF: {
+        if (C->host) { Val p; p.global = 0; if (!ev_lanes(C, n->a, &p) || !p.global) return 0; v->global = p.global; v->i = p.i; return 1; }
         if (n->a->op == N_PADD || n->a->op == N_DECAY || n->a->op == N_ADDR || n->a->op == N_CAST) {
             Node *p = n->a;
             int64_t add = 0;
@@ -647,9 +734,10 @@ static int ev_lanes(CC *C, Node *n, Val *v) { /* one value for each lane */
         if (!ev_lanes(C, n->a, v)) return 0;
         for (i = 0; i < lanes; i++) { v[i].f = -v[i].f; v[i].i = wrap(k, n->sub == O_NEG ? -v[i].i : ~v[i].i); }
         return 1;
+    case N_FUNC: return ev_addr(C, n, v);
     case N_DECAY: case N_ADDR: return ev_addr(C, n->a, v);
     case N_PADD: if (n->b->op != N_ICONST || !ev_lanes(C, n->a, v)) return 0; v->i += n->b->i * n->i; v->kind = k; return 1;
-    case N_CAST: if (n->ty->kind != PTR && n->a->ty->kind != PTR) return 0; if (!ev_lanes(C, n->a, v)) return 0; v->kind = k; return 1;
+    case N_CAST: if (n->ty->kind != PTR && n->a->ty->kind != PTR) return 0; if (!ev_lanes(C, n->a, v) || (v->global && ty_bits(n->ty) < 64)) return 0; v->kind = k; return 1;
     case N_COMPLIT: case N_VAR: return 0;
     }
     return 0;
@@ -672,9 +760,20 @@ static void gl_init(CC *C, Sym *s) { /* creates the data of a constant variable 
     Init *i;
     Val v[16];
     int j;
-    s->global = glob_new(C, ty_size(C, s->tok, s->ty), ty_align(C, s->tok, s->ty));
+    if (C->host) ph_define(C, s);
+    else s->global = glob_new(C, ty_size(C, s->tok, s->ty), ty_align(C, s->tok, s->ty));
     for (i = s->init; i; i = i->next) {
+        if (i->ty->kind == STRUCT) cc_error(C, i->n->tok, "the initial value is not constant");
         if (!ev_lanes(C, i->n, v)) cc_error(C, i->n->tok, "the initial value is not constant");
+        if (i->bits) {
+            char *p = C->glob[s->global - 1].data + i->off;
+            uint64_t u = 0, m = ~(uint64_t)0 >> (64 - i->bits);
+            size_t sz = (size_t)ty_bits(i->ty) / 8;
+            memcpy(&u, p, sz);
+            u = (u & ~(m << i->pos)) | ((uint64_t)v[0].i & m) << i->pos;
+            memcpy(p, &u, sz);
+            continue;
+        }
         for (j = 0; j < ty_lanes(i->ty); j++) gl_store(C, s->global, i->off + j * (ty_bits(ty_elem(i->ty)) / 8), &v[j]);
     }
 }
@@ -735,6 +834,7 @@ static Node *px_member(CC *C, Node *a, Tok *t) {
     if (!(f = fld_find(a->ty->rec, t->id, &off))) cc_error(C, t, "'%s' has no member '%s'", ty_str(C, a->ty), t->id->s);
     n = nd_new(C, N_MEMBER, t, ty_qual(C, f->ty, a->ty->q, a->ty->as), a, NULL);
     n->i = off;
+    if (f->isbit) { n->bits = f->bits; n->pos = f->pos; }
     return n;
 }
 
@@ -785,15 +885,18 @@ static Node *px_primary(CC *C) {
     case T_STR: return px_string(C);
     case '(':
         next(C);
+        if (C->host && C->t->k == '{') return ph_block(C);
         n = px_expr(C);
         expect(C, ')');
         return n;
     case T_ID: {
         Sym *s = t->id->sym;
+        if (t->id->kw == K_generic) return ph_generic(C);
         if (t->id->kw) break;
         next(C);
         if (s && s->kind == SY_ENUM) return nd_int(C, t, s->ty, s->val);
         if (s && s->kind == SY_VAR) { n = nd_new(C, N_VAR, t, s->ty, NULL, NULL); n->sym = s; return n; }
+        if (C->host) return ph_name(C, t, s);
         if (C->t->k == '(' && (!s || s->kind == SY_FUNC)) {
             Node *args = NULL, **end = &args;
             int nargs = 0;
@@ -838,6 +941,7 @@ static Node *px_postfix(CC *C, Node *n) {
             n = nd_deref(C, t, nd_bin(C, t, O_ADD, n, i));
             break;
         }
+        case '(': if (!C->host) return n; next(C); n = ph_call(C, t, n); break;
         case '.': next(C); n = px_member(C, n, C->t); next(C); break;
         case T_ARROW: next(C); n = px_member(C, nd_deref(C, t, n), C->t); next(C); break;
         case T_INC: case T_DEC: {
@@ -868,7 +972,7 @@ static Node *px_paren(CC *C) { /* "(type)": a cast, vector or compound literal *
         Node *n;
         s->init = in_parse(C, &s->ty);
         s->hasinit = 1;
-        if (!C->fn) { s->ty = ty_qual(C, s->ty, 0, RH_CONSTANT); gl_init(C, s); }
+        if (!C->fn) { if (C->host) s->isstatic = 1; else s->ty = ty_qual(C, s->ty, 0, RH_CONSTANT); gl_init(C, s); }
         n = nd_new(C, C->fn ? N_COMPLIT : N_VAR, t, s->ty, NULL, NULL);
         n->sym = s;
         return px_postfix(C, n);
@@ -958,6 +1062,8 @@ static Node *px_expr(CC *C) {
 static Node *ps_block(CC *C);
 
 static Node *pd_local(CC *C) { /* a declaration inside a function; returns a list of S_DECL */
+    if (C->host) return ph_declare(C, 1);
+    {
     int st = 0, fl = 0;
     Type *base = pd_specs(C, &st, &fl);
     Node *head = NULL, **end = &head;
@@ -992,6 +1098,7 @@ static Node *pd_local(CC *C) { /* a declaration inside a function; returns a lis
     } while (accept(C, ','));
     expect(C, ';');
     return head;
+    }
 }
 
 static Sym *ps_label(CC *C, Tok *t) {
@@ -1005,7 +1112,7 @@ static Sym *ps_label(CC *C, Tok *t) {
 static Node *ps_stmt(CC *C) {
     Tok *t = C->t;
     Node *n, *e;
-    int mark, k = kw(t), save, savesw;
+    int mark, scope, k = kw(t), save, savesw;
     switch (t->k) {
     case '{': return ps_block(C);
     case ';': next(C); return NULL;
@@ -1035,6 +1142,7 @@ static Node *ps_stmt(CC *C) {
     case K_while: case K_do: case K_for:
         next(C);
         n = nd_new(C, S_LOOP, t, NULL, NULL, NULL); /* a: condition, b: body, c: step, d: before; post: do */
+        scope = C->scope; C->scope = C->nbind;
         mark = C->nbind;
         if (k == K_while) { expect(C, '('); n->a = nd_cond(C, t, px_expr(C)); expect(C, ')'); }
         if (k == K_for) {
@@ -1059,6 +1167,7 @@ static Node *ps_stmt(CC *C) {
             expect(C, ';');
         }
         sc_leave(C, mark);
+        C->scope = scope;
         return n;
     case K_switch: {
         Node *old = C->sw;
@@ -1089,6 +1198,7 @@ static Node *ps_stmt(CC *C) {
         expect(C, ':');
         n->a = C->t->k == '}' ? NULL : ps_stmt(C);
         return n;
+    case K_static_assert: ph_assert(C); return NULL;
     case K_break: next(C); if (!C->inloop && !C->inswitch) cc_error(C, t, "'break' outside of a loop"); expect(C, ';'); return nd_new(C, S_BREAK, t, NULL, NULL, NULL);
     case K_continue: next(C); if (!C->inloop) cc_error(C, t, "'continue' outside of a loop"); expect(C, ';'); return nd_new(C, S_CONTINUE, t, NULL, NULL, NULL);
     case K_goto:
@@ -1106,7 +1216,7 @@ static Node *ps_stmt(CC *C) {
             e = px_expr(C);
             if (C->fn->ty->base->kind == VOID) { if (e->ty->kind != VOID) cc_error(C, t, "'%s' returns nothing", C->fn->name->s); n->a = e; }
             else n->a = nd_conv(C, t, e, C->fn->ty->base, "return");
-        } else if (C->fn->ty->base->kind != VOID) cc_error(C, t, "'%s' returns a value", C->fn->name->s);
+        } else if (C->fn->ty->base->kind != VOID && !C->host) cc_error(C, t, "'%s' returns a value", C->fn->name->s);
         expect(C, ';');
         return n;
     }
@@ -1121,7 +1231,8 @@ static Node *ps_stmt(CC *C) {
 
 static Node *ps_block(CC *C) {
     Node *b = nd_new(C, S_BLOCK, C->t, NULL, NULL, NULL), **end = &b->a;
-    int mark = C->nbind;
+    int mark = C->nbind, scope = C->scope;
+    C->scope = mark;
     expect(C, '{');
     while (C->t->k != '}') {
         if (C->t->k == T_EOF) cc_error(C, b->tok, "'{' without '}'");
@@ -1130,6 +1241,7 @@ static Node *ps_block(CC *C) {
     }
     next(C);
     sc_leave(C, mark);
+    C->scope = scope;
     return b;
 }
 
@@ -1182,6 +1294,7 @@ static void pd_toplevel(CC *C) {
     Attr a = {0};
     Type *base;
     if (accept(C, ';')) return;
+    if (C->host) { ph_declare(C, 0); return; }
     pd_attr(C, &a);
     /* attributes of a kernel often follow __kernel */
     while (kw(C->t) == K_kernel || kw(C->t) == K_attribute) { if (kw(C->t) == K_kernel) { st |= ST_KERNEL; next(C); } pd_attr(C, &a); }

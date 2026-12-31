@@ -17,7 +17,7 @@
     X(vkResetCommandPool) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCreateFence) X(vkResetFences) X(vkGetFenceStatus) \
     X(vkWaitForFences) X(vkQueueSubmit) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineLayout) \
     X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCmdBindPipeline) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) \
-    X(vkCmdCopyBuffer) X(vkCmdFillBuffer)
+    X(vkCmdCopyBuffer) X(vkCmdFillBuffer) X(vkDeviceWaitIdle) X(vkDestroyFence) X(vkDestroyPipelineLayout)
 #define X(f) PFN_##f f;
 typedef struct { VK_INSTANCE(X) VK_DEVICE(X) } VkFns;
 #undef X
@@ -46,6 +46,12 @@ typedef struct {
     pthread_mutex_t lock;   /* for what follows */
     Block *block; int nblock, cblock; /* by address */
     VkJob *idle;
+    int users;                                  /* contexts */
+    struct {                                    /* how to open the device again */
+        VkDeviceCreateInfo di; VkDeviceQueueCreateInfo qi; const char *names[3]; VkPushConstantRange range;
+        VkPhysicalDeviceFeatures2 on; VkPhysicalDeviceVulkan11Features o11; VkPhysicalDeviceVulkan12Features o12; VkPhysicalDeviceVulkan13Features o13;
+        VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR ow; VkPhysicalDeviceShaderFmaFeaturesKHR of; VkPhysicalDeviceShaderFloatControls2Features oc;
+    } make;
 } Vk;
 #define VK(d) ((Vk *)(d)->priv)
 
@@ -405,39 +411,60 @@ static int vk_pipeline(Vk *g, VkProgram *p, int k, const size_t *local, size_t l
     return vk_error("compiling a kernel", r);
 }
 
-static int vk_run(cl_device_id d, Launch *l) {
-    Vk *g = VK(d);
+static size_t vk_localmem(const Launch *l) { return l->localmem < 16 ? 16 : (l->localmem + 15) & ~(size_t)15; }
+static int vk_inside(const Launch *l) { return ((VkProgram *)l->native)->k[l->index].spv.push; } /* are the arguments push constants? */
+
+static void vk_launch(Vk *g, VkJob *j, Launch *l, VkPipeline pipe, size_t off) { /* writes the commands; off: place for the arguments in j->stage */
     VkProgram *p = (VkProgram *)l->native;
-    VkPipeline pipe;
-    VkJob *j = NULL;
-    Block print = {0};
     struct { rh_Push h; char args[256]; } push;
-    size_t localmem = l->localmem < 16 ? 16 : (l->localmem + 15) & ~(size_t)15, at[3], n = sizeof push.h;
-    int e, i, inside = p->k[l->index].spv.push;
-    if (localmem > d->localsize) return CL_OUT_OF_RESOURCES;
-    if ((e = vk_pipeline(g, p, l->index, l->local, localmem, &pipe)) != 0) return e;
-    if (l->print) {
-        if ((e = vk_new(g, l->printsize, 0, &print)) != 0) return e;
-        if ((e = vk_move(g, &print, 0, l->print, 8, 1)) != 0) { vk_drop(g, &print); return e; }
-        memcpy(l->block + l->k->argsize + offsetof(rh_Hidden, printf_buf), &print.addr, 8);
+    size_t at[3], n = sizeof push.h;
+    int i;
+    memset(&push, 0, sizeof push);
+    push.h.globals = p->consts.addr;
+    for (i = 0; i < 3; i++) push.h.groups[i] = (uint32_t)l->groups[i];
+    if (vk_inside(l)) { memcpy(push.args, l->block, l->blocksize); n += l->blocksize; }
+    else { memcpy(j->stage.map + off, l->block, l->blocksize); push.h.args = j->stage.addr + off; }
+    g->f.vkCmdBindPipeline(j->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    /* devices limit the number of work-groups that one command starts */
+    for (at[2] = 0; at[2] < l->groups[2]; at[2] += g->count[2]) for (at[1] = 0; at[1] < l->groups[1]; at[1] += g->count[1]) for (at[0] = 0; at[0] < l->groups[0]; at[0] += g->count[0]) {
+        uint32_t c[3];
+        for (i = 0; i < 3; i++) { size_t rest = l->groups[i] - at[i]; push.h.base[i] = (uint32_t)at[i]; c[i] = rest < g->count[i] ? (uint32_t)rest : g->count[i]; }
+        g->f.vkCmdPushConstants(j->cb, g->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)n, &push);
+        g->f.vkCmdDispatch(j->cb, c[0], c[1], c[2]);
     }
-    if (!(e = vk_begin(g, &j, inside ? 0 : l->blocksize))) {
-        memset(&push, 0, sizeof push);
-        push.h.globals = p->consts.addr;
-        for (i = 0; i < 3; i++) push.h.groups[i] = (uint32_t)l->groups[i];
-        if (inside) { memcpy(push.args, l->block, l->blocksize); n += l->blocksize; }
-        else { memcpy(j->stage.map, l->block, l->blocksize); push.h.args = j->stage.addr; }
-        g->f.vkCmdBindPipeline(j->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-        /* devices limit the number of work-groups that one command starts */
-        for (at[2] = 0; at[2] < l->groups[2]; at[2] += g->count[2]) for (at[1] = 0; at[1] < l->groups[1]; at[1] += g->count[1]) for (at[0] = 0; at[0] < l->groups[0]; at[0] += g->count[0]) {
-            uint32_t c[3];
-            for (i = 0; i < 3; i++) { size_t rest = l->groups[i] - at[i]; push.h.base[i] = (uint32_t)at[i]; c[i] = rest < g->count[i] ? (uint32_t)rest : g->count[i]; }
-            g->f.vkCmdPushConstants(j->cb, g->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)n, &push);
-            g->f.vkCmdDispatch(j->cb, c[0], c[1], c[2]);
-        }
+}
+
+static int vk_runs(cl_device_id d, Launch **l, int n) { /* all in one submission: the host waits only once */
+    Vk *g = VK(d);
+    VkJob *j = NULL;
+    VkPipeline pipe[RUNS];
+    size_t stage = 0;
+    int e, i;
+    for (i = 0; i < n; i++) {
+        size_t m = vk_localmem(l[i]);
+        if (m > d->localsize) return CL_OUT_OF_RESOURCES;
+        if ((e = vk_pipeline(g, (VkProgram *)l[i]->native, l[i]->index, l[i]->local, m, &pipe[i])) != 0) return CL_OUT_OF_RESOURCES;
+        if (!vk_inside(l[i])) stage += (l[i]->blocksize + 255) & ~(size_t)255;
+    }
+    if (!(e = vk_begin(g, &j, stage))) for (stage = 0, i = 0; i < n; i++) {
+        if (i) vk_barrier(g, j, 0);
+        vk_launch(g, j, l[i], pipe[i], stage);
+        if (!vk_inside(l[i])) stage += (l[i]->blocksize + 255) & ~(size_t)255;
     }
     e = j ? vk_finish(g, j, e) : e;
-    if (print.buf) {
+    return e ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
+}
+
+static int vk_run(cl_device_id d, Launch *l) {
+    Vk *g = VK(d);
+    Block print = {0};
+    int e;
+    if (!l->print) return vk_runs(d, &l, 1);
+    if ((e = vk_new(g, l->printsize, 0, &print)) != 0) return e;
+    if ((e = vk_move(g, &print, 0, l->print, 8, 1)) != 0) { vk_drop(g, &print); return e; }
+    memcpy(l->block + l->k->argsize + offsetof(rh_Hidden, printf_buf), &print.addr, 8);
+    e = vk_runs(d, &l, 1);
+    {
         uint32_t used = 0;
         if (!e) e = vk_move(g, &print, 0, (char *)&used, 4, 0);
         if (used > l->printsize) used = (uint32_t)l->printsize;
@@ -447,7 +474,7 @@ static int vk_run(cl_device_id d, Launch *l) {
     return e ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
 }
 
-static const DevOps vk_ops = {vk_build, vk_unbuild, vk_alloc, vk_free, vk_write, vk_read, vk_copy, vk_fill, vk_run, vk_maxgroup};
+static const DevOps vk_ops = {vk_build, vk_unbuild, vk_alloc, vk_free, vk_write, vk_read, vk_copy, vk_fill, vk_run, vk_runs, vk_maxgroup};
 
 /* ---- finding devices ---- */
 
@@ -456,6 +483,9 @@ static int vk_named(const char *want, const char *name) { /* does name contain w
     for (; *name; name++) { for (i = 0; i < n && name[i] && tolower((unsigned char)name[i]) == tolower((unsigned char)want[i]); i++) {} if (i == n) return 1; }
     return 0;
 }
+
+static const float vk_prio[VK_QUEUES] = {0.5f, 0.5f, 0.5f, 0.5f};
+static int vk_start(Vk *g);
 
 static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *want) {
     VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
@@ -469,17 +499,14 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     VkPhysicalDeviceVulkan12Features h12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES}, o12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features h13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES}, o13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR hw = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR}, ow;
-    VkPhysicalDeviceShaderFmaFeaturesKHR hf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR}, of;
-    VkPhysicalDeviceShaderFloatControls2Features hc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES}, oc;
+    VkPhysicalDeviceShaderFmaFeaturesKHR hf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR}, of = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR};
+    VkPhysicalDeviceShaderFloatControls2Features hc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES}, oc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES};
     VkQueueFamilyProperties fam[16];
     VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     VkDeviceCreateInfo di = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    VkPushConstantRange range;
     VkExtensionProperties *ext;
     VkPhysicalDeviceLimits *lim = &pr.properties.limits;
-    static const float prio[VK_QUEUES] = {0.5f, 0.5f, 0.5f, 0.5f};
-    const char *names[3], *why = NULL;
+    const char *names[3] = {NULL}, *why = NULL;
     uint32_t n = 0, i, next = 0, best = ~0u;
     int hasfma = 0, hasstrict = 0, haslayout = 0, hasnv = 0, hasamd = 0;
     cl_device_id d;
@@ -543,25 +570,24 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     if (hasstrict && hc.shaderFloatControls2) { oc = hc; oc.pNext = ow.pNext; ow.pNext = &oc; names[next++] = "VK_KHR_shader_float_controls2"; g->t.strict = 1; }
     qi.queueFamilyIndex = best;
     qi.queueCount = (uint32_t)g->nqueue;
-    qi.pQueuePriorities = prio;
+    qi.pQueuePriorities = vk_prio;
     di.pNext = &on;
     di.queueCreateInfoCount = 1;
     di.pQueueCreateInfos = &qi;
     di.enabledExtensionCount = next;
     di.ppEnabledExtensionNames = names;
-    if (vk_error("vkCreateDevice", f->vkCreateDevice(phys, &di, NULL, &g->dev))) { free(d); free(g); return NULL; }
-#define X(fn) if (!(g->f.fn = (PFN_##fn)f->vkGetDeviceProcAddr(g->dev, #fn))) { free(d); free(g); return NULL; }
-    VK_DEVICE(X)
-#undef X
-    for (i = 0; i < (uint32_t)g->nqueue; i++) { g->f.vkGetDeviceQueue(g->dev, best, i, &g->queue[i]); pthread_mutex_init(&g->qlock[i], NULL); }
+    g->make.di = di; g->make.qi = qi; memcpy(g->make.names, names, sizeof names);
+    g->make.on = on; g->make.o11 = o11; g->make.o12 = o12; g->make.o13 = o13; g->make.ow = ow; g->make.of = of; g->make.oc = oc;
+    g->make.di.pNext = &g->make.on; g->make.di.pQueueCreateInfos = &g->make.qi; g->make.di.ppEnabledExtensionNames = g->make.names;
+    g->make.on.pNext = &g->make.o11; g->make.o11.pNext = &g->make.o12; g->make.o12.pNext = &g->make.o13; g->make.o13.pNext = &g->make.ow;
+    g->make.oc.pNext = g->t.fma ? &g->make.of : NULL;
+    g->make.ow.pNext = g->t.strict ? (void *)&g->make.oc : g->make.oc.pNext;
+    g->make.range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    g->make.range.size = lim->maxPushConstantsSize < 256 ? lim->maxPushConstantsSize & ~3u : 256;
+    for (i = 0; i < (uint32_t)g->nqueue; i++) pthread_mutex_init(&g->qlock[i], NULL);
     pthread_mutex_init(&g->lock, NULL);
-    range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    range.offset = 0;
-    range.size = lim->maxPushConstantsSize < 256 ? lim->maxPushConstantsSize & ~3u : 256;
-    li.pushConstantRangeCount = 1;
-    li.pPushConstantRanges = &range;
-    if (vk_error("vkCreatePipelineLayout", g->f.vkCreatePipelineLayout(g->dev, &li, NULL, &g->layout))) { g->f.vkDestroyDevice(g->dev, NULL); free(d); free(g); return NULL; }
-    g->t.maxpush = (int)range.size;
+    if (vk_start(g)) { free(d); free(g); return NULL; }
+    g->t.maxpush = (int)g->make.range.size;
     g->t.denorm32 = p12.shaderDenormPreserveFloat32 == VK_TRUE;
     g->t.denorm64 = p12.shaderDenormPreserveFloat64 == VK_TRUE;
     g->t.nan = p12.shaderSignedZeroInfNanPreserveFloat32 && p12.shaderSignedZeroInfNanPreserveFloat64;
@@ -596,6 +622,57 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     return d;
 }
 
+static int vk_start(Vk *g) { /* opens the device */
+    VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    int i;
+    if (vk_error("vkCreateDevice", g->f.vkCreateDevice(g->phys, &g->make.di, NULL, &g->dev))) { g->dev = VK_NULL_HANDLE; return -1; }
+#define X(fn) if (!(g->f.fn = (PFN_##fn)g->f.vkGetDeviceProcAddr(g->dev, #fn))) return -1;
+    VK_DEVICE(X)
+#undef X
+    for (i = 0; i < g->nqueue; i++) g->f.vkGetDeviceQueue(g->dev, g->family, (uint32_t)i, &g->queue[i]);
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &g->make.range;
+    if (vk_error("vkCreatePipelineLayout", g->f.vkCreatePipelineLayout(g->dev, &li, NULL, &g->layout))) { g->f.vkDestroyDevice(g->dev, NULL); g->dev = VK_NULL_HANDLE; return -1; }
+    return 0;
+}
+
+static void vk_stop(Vk *g) {
+    VkJob *j;
+    if (!g->dev) return;
+    g->f.vkDeviceWaitIdle(g->dev);
+    while ((j = g->idle) != NULL) {
+        g->idle = j->next;
+        vk_drop(g, &j->stage);
+        g->f.vkDestroyFence(g->dev, j->fence, NULL);
+        g->f.vkDestroyCommandPool(g->dev, j->pool, NULL);
+        free(j);
+    }
+    g->f.vkDestroyPipelineLayout(g->dev, g->layout, NULL);
+    g->f.vkDestroyDevice(g->dev, NULL);
+    g->dev = VK_NULL_HANDLE;
+}
+static void vk_close(cl_device_id d) { if (d->ops == &vk_ops) vk_stop(VK(d)); } /* at the end of the program */
+
+/* A device is open while contexts use it. NVIDIA's driver compiles on a thread of its own, which
+   crashes if exit() ends its libraries meanwhile; closing the device waits for that thread. No
+   handler of ours is sure to run before those of the driver, which registers some at any time. */
+static pthread_mutex_t vk_using = PTHREAD_MUTEX_INITIALIZER;
+static int vk_use(cl_device_id d, int by) { /* by: 1 or -1 */
+    Vk *g = VK(d);
+    int e = 0;
+    if (d->ops != &vk_ops) return 0;
+    pthread_mutex_lock(&vk_using);
+    if (by > 0 && !g->dev) e = vk_start(g);
+    if (!e) g->users += by;
+    if (by < 0 && !g->users) vk_stop(g);
+    pthread_mutex_unlock(&vk_using);
+    return e;
+}
+
+static struct { VkInstance inst; PFN_vkDestroyInstance destroy; } instances[8];
+static int ninstances;
+static void vk_end(void) { while (ninstances) { ninstances--; instances[ninstances].destroy(instances[ninstances].inst, NULL); } } /* after vk_close for every device */
+
 static int vk_enumerate(PFN_vkGetInstanceProcAddr get, const char *want, cl_device_id *out, int max) {
     VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
     VkInstanceCreateInfo ci = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -619,6 +696,7 @@ static int vk_enumerate(PFN_vkGetInstanceProcAddr get, const char *want, cl_devi
     if (f.vkEnumeratePhysicalDevices(inst, &n, phys) < 0) n = 0;
     for (i = 0; i < n && found < max; i++) { cl_device_id d = vk_open(&f, phys[i], want); if (d) out[found++] = d; }
     if (!found) f.vkDestroyInstance(inst, NULL);
+    else if (ninstances < 8) { instances[ninstances].inst = inst; instances[ninstances++].destroy = f.vkDestroyInstance; }
     return found;
 }
 

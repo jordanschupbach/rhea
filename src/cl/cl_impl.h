@@ -37,6 +37,7 @@ typedef struct { char *p; size_t n, cap; } Text;
 
 typedef struct NativeProgram NativeProgram; /* defined by each device */
 typedef struct Launch Launch;
+enum { RUNS = 64 }; /* at most so many launches at a time */
 
 /* What a device can do. Functions that return int give an OpenCL error code. */
 typedef struct {
@@ -49,6 +50,7 @@ typedef struct {
     int (*copy)(cl_device_id d, uint64_t dst, uint64_t src, size_t n);
     int (*fill)(cl_device_id d, uint64_t dst, const void *pat, size_t patsize, size_t n);
     int (*run)(cl_device_id d, Launch *l); /* waits until it is done */
+    int (*runs)(cl_device_id d, Launch **l, int n); /* some that do not print, one after the other; NULL: use run */
     size_t (*maxgroup)(cl_device_id d, NativeProgram *p, int kernel); /* largest work-group for a kernel */
 } DevOps;
 
@@ -70,6 +72,8 @@ struct _cl_device_id {
     int weak;                   /* its division and square root are not accurate for all numbers */
     int loose;                  /* they are not always rounded correctly for float */
     int flush;                  /* denormal numbers of type float may become 0 */
+    int simd;                   /* the CPU: work-items in step, 16 with AVX-512, 8 with AVX2; kernels are made by emit_x64.c. 0: by revise */
+    int single;                 /* for tests: only code for one work-item */
     cl_uint wave;               /* work-items that run in step */
     void *priv;
 };
@@ -189,6 +193,8 @@ struct _cl_command_queue {
     cl_event running;
     atomic_int hold;            /* 1 for the program's references, and 1 for each event */
     int stop;
+    int late;                   /* the running command is complete, and its events are being put away */
+    int counted;                /* in ending */
     pthread_t thread;
 };
 

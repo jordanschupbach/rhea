@@ -422,7 +422,9 @@ static uint32_t sp_cvt(Spv *S, int to, int from, uint32_t a) {
     }
     if (to >= F32) return sp_v(S, isneg(from) ? Sp_ConvertSToF : Sp_ConvertUToF, t, 1, a, 0, 0);
     if (ir_class(to) == ir_class(from)) return a;
-    return sp_v(S, isneg(from) && ir_class(to) == I64 ? Sp_SConvert : Sp_UConvert, t, 1, a, 0, 0);
+    /* not OpSConvert: NVIDIA (driver 620.73) then calculates wrong addresses from (int)get_global_id(0) */
+    if (isneg(from) && ir_class(to) == I64) return sp_pair(S, a, sp_v(S, Sp_ShiftRightArithmetic, U32T, 2, a, sp_u32(S, 31), 0));
+    return sp_v(S, Sp_UConvert, t, 1, a, 0, 0);
 }
 
 static void sp_ins(Spv *S, Ins *i) {

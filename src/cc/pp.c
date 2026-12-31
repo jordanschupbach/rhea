@@ -469,7 +469,7 @@ static File *pp_newfile(CC *C, const char *name, const char *text) {
     return C->files = f;
 }
 
-static void pp_include(CC *C, Tok *at, Tok *t) {
+static void pp_include(CC *C, Tok *at, Tok *t, int next) { /* next: only in the directories after that of this file */
     char name[1024], path[2100];
     int i, quoted = 0;
     size_t n = 0;
@@ -485,12 +485,12 @@ static void pp_include(CC *C, Tok *at, Tok *t) {
         }
     } else cc_error(C, at, "expected a file name");
     name[n] = 0;
-    for (i = 0; i < C->o->nheaders; i++) if (!strcmp(C->o->headers[i].name, name)) {
+    for (i = 0; i < C->o->nheaders && !next; i++) if (!strcmp(C->o->headers[i].name, name)) {
         for (f = C->files; f; f = f->next) if (!strcmp(f->name, name) && f->once) return;
         pp_push(C, pp_newfile(C, name, C->o->headers[i].text));
         return;
     }
-    for (i = quoted ? -1 : 0; i < C->nipath + 1; i++) {
+    for (i = next ? at->file ? at->file->dir : 0 : quoted ? -1 : 0; i < C->nipath + 1; i++) {
         FILE *fp;
         if (name[0] == '/') { if (i > 0) break; strcpy(path, name); }
         else if (i < 0) {
@@ -509,6 +509,8 @@ static void pp_include(CC *C, Tok *at, Tok *t) {
             fclose(fp);
             buf_put(&b, "", 0);
             f = pp_newfile(C, path, b.p);
+            f->fromdisk = 1;
+            f->dir = i + 1;
             free(b.p);
             pp_push(C, f);
             return;
@@ -561,7 +563,7 @@ static void pp_directive(CC *C) {
         C->nifs--;
     } else if (pp_is(d, "define")) pp_define(C, pp_line(C));
     else if (pp_is(d, "undef")) { l = pp_line(C); if (l->k != T_ID) cc_error(C, d, "expected a macro name"); l->id->mac = NULL; }
-    else if (pp_is(d, "include")) { l = pp_line(C); pp_include(C, d, l); }
+    else if (pp_is(d, "include") || (C->host && pp_is(d, "include_next"))) { l = pp_line(C); pp_include(C, d, l, d->len > 7); }
     else if (pp_is(d, "error")) {
         l = pp_line(C);
         cc_error(C, d, "%.*s", l->k == T_EOF ? 0 : (int)strcspn(l->at, "\n"), l->at ? l->at : "");

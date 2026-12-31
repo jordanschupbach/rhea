@@ -47,8 +47,17 @@ target_include_directories(rhcc PRIVATE ${gen})
 add_dependencies(rhcc cl_text)
 set_property(SOURCE src/cc/cc.c APPEND PROPERTY OBJECT_DEPENDS "${cc_parts};${gen}/cl_text.h")
 
-add_executable(rhea src/driver/main.c $<TARGET_OBJECTS:rhcc>)
+add_executable(rhea src/driver/main.c src/driver/host.c src/driver/link.c $<TARGET_OBJECTS:rhcc>)
 target_include_directories(rhea PRIVATE src/cc)
+# Where the C library is, for `rhea file.c`. Systems like NixOS have none in /usr.
+foreach(what INCLUDE LIBRARY LINKER)
+  set(from ${what}_PATH)
+  if(what STREQUAL LINKER)
+    set(from DYNAMIC_LINKER)
+  endif()
+  set(RHEA_DEFAULT_${what} "$ENV{RCC_${from}}" CACHE STRING "The default of RHEA_${from}")
+  set_property(SOURCE src/driver/host.c APPEND PROPERTY COMPILE_DEFINITIONS "RHEA_DEFAULT_${what}=\"${RHEA_DEFAULT_${what}}\"")
+endforeach()
 target_link_libraries(rhea PRIVATE m)
 
 # The OpenCL library, for direct linking or behind an ICD loader.
@@ -57,6 +66,17 @@ add_library(OpenCL SHARED src/cl/opencl.c third_party/revise/rcc.c $<TARGET_OBJE
 set_target_properties(OpenCL PROPERTIES VERSION 1.0.0 SOVERSION 1)
 target_include_directories(OpenCL PRIVATE src/cc third_party/revise ${OPENCL_HEADERS} ${VULKAN_HEADERS})
 target_link_libraries(OpenCL PRIVATE m dl pthread)
+# Its functions have versions. rcc cannot write those, but our own linker can: it links the library again.
+if(NOT RHEA_WITH_RCC)
+  target_link_options(OpenCL PRIVATE -Wl,--version-script=${CMAKE_SOURCE_DIR}/src/cl/opencl.map)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_dependencies(OpenCL rhea)
+  add_custom_command(TARGET OpenCL POST_BUILD
+    COMMAND rhea -shared -o $<TARGET_FILE:OpenCL> $<TARGET_OBJECTS:OpenCL> $<TARGET_OBJECTS:rhcc> -lm -ldl -lpthread
+            -Wl,-soname,$<TARGET_SONAME_FILE_NAME:OpenCL> -Wl,--version-script=${CMAKE_SOURCE_DIR}/src/cl/opencl.map
+    COMMAND_EXPAND_LISTS VERBATIM)
+endif()
+set_property(TARGET OpenCL APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURCE_DIR}/src/cl/opencl.map)
 set_property(SOURCE src/cl/opencl.c APPEND PROPERTY OBJECT_DEPENDS "${cl_parts};${CMAKE_SOURCE_DIR}/src/cc/rhcc.h")
 set_property(SOURCE third_party/revise/rcc.c PROPERTY COMPILE_OPTIONS -w)
 set_property(SOURCE src/cl/opencl.c PROPERTY COMPILE_OPTIONS -Wno-unused-parameter)

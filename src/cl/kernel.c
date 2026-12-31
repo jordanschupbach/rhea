@@ -162,7 +162,7 @@ API(cl_int, clGetKernelWorkGroupInfo, (cl_kernel k, cl_device_id d, cl_kernel_wo
         return info(v, sizeof v, cap, out, ret);
     }
     case CL_KERNEL_LOCAL_MEM_SIZE: INFO(cl_ulong, kern_local(k, NULL));
-    case CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE: INFO(size_t, d->host ? 1 : d->wave);
+    case CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE: INFO(size_t, !d->host ? d->wave : k->prog->build[x].mod->kernel[k->index[x]].wave ? (size_t)k->prog->build[x].mod->kernel[k->index[x]].wave : 1);
     case CL_KERNEL_PRIVATE_MEM_SIZE: INFO(cl_ulong, (cl_ulong)k->k->privsize);
     case CL_KERNEL_GLOBAL_WORK_SIZE: return CL_INVALID_VALUE; /* only for built-in kernels */
     }

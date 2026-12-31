@@ -19,6 +19,10 @@ Install with `cmake --install build/rcc --prefix DIR`, and link programs with
 The `rhea` command shows what the compiler makes of a kernel: `rhea -emit-c a.cl`
 `rhea -emit-ptx a.cl`, and `rhea -emit-spirv a.cl | spirv-dis`.
 
+`rhea` is also a C compiler and linker for x86-64 Linux: `rhea main.c -lOpenCL -o main` takes
+the usual options of `cc`. `src/cc/gen_host.c`, `emit_host.c` and `object.c` make object files,
+`src/driver/link.c` links them. `just fuzz` compares it with gcc on random programs.
+
 ## How it works
 
 - `src/cc` compiles OpenCL C 1.2 to a small intermediate code, and that to C, SPIR-V or PTX.

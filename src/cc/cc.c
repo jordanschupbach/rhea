@@ -4,11 +4,15 @@
 #include "pp.c"
 #include "type.c"
 #include "parse.c"
+#include "parse_host.c"
 #include "builtin.c"
 #include "gen.c"
+#include "gen_host.c"
 #include "emit_c.c"
 #include "emit_ptx.c"
 #include "emit_spirv.c"
+#include "emit_x64.c"
+#include "emit_host.c"
 #include "cl_text.h" /* prelude.cl and macros.cl, made by cmake */
 
 static void cc_keywords(CC *C) {
@@ -22,7 +26,7 @@ static void cc_keywords(CC *C) {
     static const uint8_t len[] = {2, 3, 4, 8, 16};
     char s[40];
     size_t i, j;
-    for (i = 1; i < K_END; i++) if (i != K_vector && i != K_attribute && i != K_alignof && !(i >= K_uchar && i <= K_ulong)) cc_id(C, names[i])->kw = (int)i;
+    for (i = 1; i < K_END; i++) if (i != K_vector && i != K_attribute && i != K_alignof && !(i >= K_uchar && i <= K_ulong) && !(i >= K_thread_local && i <= K_alignas) && !(i >= K_static_assert && i <= K_asm)) cc_id(C, names[i])->kw = (int)i;
     cc_id(C, "_Alignof")->kw = K_alignof;
     for (i = 0; i < sizeof under / sizeof *under; i++) {
         int k = K_NONE;
@@ -94,6 +98,8 @@ unknown:
 
 int rh_check_options(const char *options) { return cc_options(NULL, options, NULL, NULL, 0); }
 
+static void cc_hostwords(CC *C);
+
 static CC *cc_new(const rh_Options *o) {
     CC *C = cc_xalloc(NULL, sizeof *C);
     int i;
@@ -101,18 +107,18 @@ static CC *cc_new(const rh_Options *o) {
     C->o = o;
     C->std = 120;
     C->funcend = &C->funcs;
-    for (i = 0; i <= DOUBLE; i++) C->base[i] = ty_new(C, i, NULL);
+    for (i = 0; i <= LDBL; i++) C->base[i] = ty_new(C, i, NULL);
     C->t_size = C->base[ULONG];
-    cc_keywords(C);
+    if (o->target == RH_HOST) { C->host = 1; cc_hostwords(C); } else cc_keywords(C);
     return C;
 }
 
 static void cc_delete(CC *C) {
     Chunk *c, *n;
     int i;
-    for (i = 0; i < C->nfn; i++) { free(C->fnv[i]->ins); free(C->fnv[i]->reg); free(C->fnv[i]->slot); }
+    for (i = 0; i < C->nfn; i++) { free(C->fnv[i]->ins); free(C->fnv[i]->call); free(C->fnv[i]->reg); free(C->fnv[i]->slot); }
     for (i = 0; i < C->nglob; i++) free(C->glob[i].rel);
-    free(C->fnv); free(C->kern); free(C->glob); free(C->str); free(C->bind); free(C->ifs); free(C->ipath); free(C->log.p);
+    free(C->fnv); free(C->kern); free(C->glob); free(C->str); free(C->bind); free(C->todo); free(C->ifs); free(C->ipath); free(C->log.p);
     for (c = C->chunks; c; c = n) { n = c->next; free(c); }
     free(C);
 }
@@ -198,36 +204,47 @@ rh_Module *rh_compile(const rh_Options *o, const char *const *src, int nsrc, cha
 
 void rh_free(rh_Module *m) { if (m) { cc_delete(m->priv); free(m); } }
 
+static char *cc_text(CC *C, size_t *n) { /* the input after preprocessing */
+    Buf out = {0};
+    Tok *t;
+    int line = 1;
+    File *f = NULL;
+    buf_put(&out, "", 0);
+    while ((t = pp_next(C))->k != T_EOF) {
+        if (t->file != f || t->line < line || t->line > line + 8) {
+            buf_f(&out, "%s#line %d \"%s\"\n", out.n ? "\n" : "", t->line, t->file ? t->file->name : "");
+            f = t->file;
+            line = t->line;
+        }
+        while (line < t->line) { buf_put(&out, "\n", 1); line++; }
+        if (t->sp || (out.n && out.p[out.n - 1] != '\n')) buf_put(&out, " ", 1);
+        buf_put(&out, t->s, (size_t)t->len);
+    }
+    buf_put(&out, "\n", 1);
+    *n = out.n;
+    return out.p;
+}
+
 char *rh_preprocess(const rh_Options *o, const char *src, char **log) {
     CC *C = cc_new(o);
-    Buf defs = {0}, out = {0};
-    char bad[256] = "";
+    Buf defs = {0};
+    char bad[256] = "", *volatile text = NULL;
     volatile int ok = 0;
     if (cc_options(C, o->options, &defs, bad, sizeof bad)) buf_f(&C->log, "error: unknown option '%s'\n", bad);
     else if (!setjmp(C->err)) {
-        Tok *t;
-        int line = 1;
-        File *f = NULL;
+        size_t n;
+        char *p;
         cc_macros(C, defs.p);
         cc_begin(C, "<source>", src);
-        buf_put(&out, "", 0);
-        while ((t = pp_next(C))->k != T_EOF) {
-            if (t->file != f || t->line < line || t->line > line + 8) {
-                buf_f(&out, "%s#line %d \"%s\"\n", out.n ? "\n" : "", t->line, t->file ? t->file->name : "");
-                f = t->file;
-                line = t->line;
-            }
-            while (line < t->line) { buf_put(&out, "\n", 1); line++; }
-            if (t->sp || (out.n && out.p[out.n - 1] != '\n')) buf_put(&out, " ", 1);
-            buf_put(&out, t->s, (size_t)t->len);
-        }
-        buf_put(&out, "\n", 1);
-        if (C->nocontract) buf_f(&out, "#pragma OPENCL FP_CONTRACT OFF\n");
+        text = p = cc_text(C, &n);
+        if (C->nocontract) { const char *s = "#pragma OPENCL FP_CONTRACT OFF\n"; if (!(p = realloc(p, n + strlen(s) + 1))) abort(); text = strcat(p, s); }
         ok = 1;
     }
     free(defs.p);
     if (log) *log = cc_takelog(C);
     cc_delete(C);
-    if (!ok) { free(out.p); return NULL; }
-    return out.p;
+    if (!ok) { free(text); return NULL; }
+    return text;
 }
+
+#include "object.c"

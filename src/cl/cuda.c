@@ -152,7 +152,7 @@ static int cuda_run(cl_device_id d, Launch *l) {
     return e ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
 }
 
-static const DevOps cuda_ops = {cuda_build, cuda_unbuild, cuda_alloc, cuda_free, cuda_write, cuda_read, cuda_copy, cuda_fill, cuda_run, cuda_maxgroup};
+static const DevOps cuda_ops = {cuda_build, cuda_unbuild, cuda_alloc, cuda_free, cuda_write, cuda_read, cuda_copy, cuda_fill, cuda_run, NULL, cuda_maxgroup};
 
 static int cuda_load(void) {
     void *h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);

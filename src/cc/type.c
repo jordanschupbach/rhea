@@ -10,10 +10,11 @@ static Type *ty_new(CC *C, int kind, Type *base) {
 static int64_t ty_size(CC *C, Tok *at, const Type *t) {
     static const uint8_t sz[] = {1, 1, 1, 1, 2, 2, 4, 4, 8, 8, 2, 4, 8, 8};
     switch (t->kind) {
+    case LDBL: return 16;
     case ARRAY: if (t->len < 0) cc_error(C, at, "the size of this array is not known"); return t->len * ty_size(C, at, t->base);
     case VEC: return (t->len == 3 ? 4 : t->len) * sz[t->base->kind];
     case STRUCT: if (!t->rec->complete) cc_error(C, at, "'%s' is not defined", t->rec->tag ? t->rec->tag->s : "struct"); return t->rec->size;
-    case FUNC: cc_error(C, at, "a function has no size");
+    case FUNC: if (C->host) return 1; cc_error(C, at, "a function has no size");
     }
     return sz[t->kind];
 }
@@ -58,8 +59,8 @@ static Type *ty_like(CC *C, Type *t, int kind) { return t->kind == VEC ? ty_vec(
 static Type *ty_ptr(CC *C, Type *t) { return ty_new(C, PTR, t); }
 
 static int ty_isint(const Type *t) { return t->kind >= BOOL && t->kind <= ULONG; }
-static int ty_isflo(const Type *t) { return t->kind == FLOAT || t->kind == DOUBLE; }
-static int ty_isarith(const Type *t) { return t->kind >= BOOL && t->kind <= DOUBLE && t->kind != HALF; }
+static int ty_isflo(const Type *t) { return t->kind == FLOAT || t->kind == DOUBLE || t->kind == LDBL; }
+static int ty_isarith(const Type *t) { return (t->kind >= BOOL && t->kind <= DOUBLE && t->kind != HALF) || t->kind == LDBL; }
 static int ty_isscalar(const Type *t) { return ty_isarith(t) || t->kind == PTR; }
 static int ty_isuns(int k) { return k == BOOL || k == UCHAR || k == USHORT || k == UINT || k == ULONG || k == PTR; }
 static Type *ty_elem(Type *t) { return t->kind == VEC ? t->base : t; }
@@ -81,8 +82,9 @@ static int ty_same(const Type *a, const Type *b, int quals) {
     case STRUCT: return a->rec == b->rec;
     case FUNC:
         if (!ty_same(a->base, b->base, 0)) return 0;
+        if (a->variadic == 2 || b->variadic == 2) return 1;
         for (p = a->params, q = b->params; p && q; p = p->next, q = q->next) if (!ty_same(p->ty, q->ty, 0) || (p->ty->kind == PTR && p->ty->base->as != q->ty->base->as)) return 0;
-        return !p && !q;
+        return !p && !q && a->variadic == b->variadic;
     }
     return 1;
 }
@@ -101,6 +103,7 @@ static void ty_name(Buf *b, const Type *t) {
     case VEC: buf_f(b, "%s%d", names[t->base->kind], (int)t->len); break;
     case STRUCT: buf_f(b, "%s%s%s", t->rec->isunion ? "union" : "struct", t->rec->tag ? " " : "", t->rec->tag ? t->rec->tag->s : ""); break;
     case FUNC: buf_f(b, "function"); break;
+    case LDBL: buf_f(b, "long double"); break;
     default: buf_f(b, "%s", names[t->kind]);
     }
 }
@@ -180,9 +183,17 @@ static Node *nd_cast(CC *C, Tok *t, Node *n, Type *ty) { /* between scalars, no 
 /* A value: arrays become pointers, qualifiers go away. */
 static Node *nd_rval(CC *C, Node *n) {
     if (n->ty->kind == ARRAY) return nd_new(C, N_DECAY, n->tok, ty_ptr(C, n->ty->base), n, NULL);
-    if (n->ty->kind == FUNC) cc_error(C, n->tok, "function pointers are not allowed");
+    if (n->ty->kind == FUNC) {
+        Node *k;
+        if (!C->host) cc_error(C, n->tok, "function pointers are not allowed");
+        if (n->op == N_DEREF) return nd_rval(C, n->a);
+        k = NEW(C, Node);
+        *k = *n;
+        k->ty = ty_ptr(C, n->ty);
+        return k;
+    }
     if (n->ty->kind == HALF) cc_error(C, n->tok, "half values can only be used through vload_half and vstore_half");
-    if (n->op == N_VAR && n->sym->isglobal && n->sym->hasinit && n->ty->q & Q_CONST && ty_isarith(n->ty) && n->sym->init && nd_isconst(n->sym->init->n)) {
+    if (n->op == N_VAR && n->sym->isglobal && n->sym->hasinit && n->ty->q & Q_CONST && !(n->ty->q & Q_VOLATILE) && ty_isarith(n->ty) && n->sym->init && nd_isconst(n->sym->init->n)) {
         Node *k = NEW(C, Node); /* a constant variable */
         *k = *n->sym->init->n;
         k->tok = n->tok;
@@ -198,7 +209,7 @@ static Node *nd_rval(CC *C, Node *n) {
     return n;
 }
 
-static Node *nd_promote(CC *C, Node *n) { return ty_isint(n->ty) && n->ty->kind < INT ? nd_cast(C, n->tok, n, C->base[INT]) : n; }
+static Node *nd_promote(CC *C, Node *n) { return ty_isint(n->ty) && (n->ty->kind < INT || (n->op == N_MEMBER && n->bits && n->bits < 32 && n->ty->kind == UINT)) ? nd_cast(C, n->tok, n, C->base[INT]) : n; }
 
 static Type *ty_common(CC *C, Type *a, Type *b) { /* the usual arithmetic conversions of two scalars */
     int k = a->kind > b->kind ? a->kind : b->kind;
@@ -456,6 +467,10 @@ static Node *nd_ternary(CC *C, Tok *t, Node *c, Node *a, Node *b) {
     } else if (a->ty->kind == PTR || b->ty->kind == PTR) {
         ty = a->ty->kind == PTR && !(nd_isnull(a) && b->ty->kind == PTR) ? a->ty : b->ty;
         if (ty->base->kind == VOID && a->ty->kind == PTR && b->ty->kind == PTR) ty = a->ty;
+        if (C->host && a->ty->kind == PTR && b->ty->kind == PTR && !nd_isnull(a) && !nd_isnull(b)) { /* to void if one is, and const if one is */
+            ty = a->ty->base->kind == VOID ? a->ty : b->ty->base->kind == VOID ? b->ty : a->ty;
+            ty = ty_ptr(C, ty_qual(C, ty->base, a->ty->base->q | b->ty->base->q, 0));
+        }
         a = nd_conv(C, t, a, ty, "operand");
         b = nd_conv(C, t, b, ty, "operand");
     } else if (a->ty->kind == b->ty->kind && (a->ty->kind == VOID || (a->ty->kind == STRUCT && a->ty->rec == b->ty->rec))) ty = a->ty;
@@ -463,6 +478,7 @@ static Node *nd_ternary(CC *C, Tok *t, Node *c, Node *a, Node *b) {
     if (c->ty->kind != VEC) {
         c = nd_cond(C, t, c);
         if (c->op == N_ICONST && nd_isconst(a) && nd_isconst(b)) return c->i ? a : b;
+        if (C->host && c->op == N_ICONST) return c->i ? a : b; /* math.h chooses functions so */
     }
     n = nd_new(C, N_COND, t, ty, a, b);
     n->c = c;
@@ -496,6 +512,8 @@ static Node *nd_deref(CC *C, Tok *t, Node *a) {
 static void nd_take(Node *n) { while (n->op == N_MEMBER || n->op == N_SWZ) n = n->a; if (n->op == N_VAR || n->op == N_COMPLIT) n->sym->addrtaken = 1; }
 
 static Node *nd_addr(CC *C, Tok *t, Node *a) {
+    if (a->ty->kind == FUNC) return nd_rval(C, a);
+    if (a->op == N_MEMBER && a->bits) cc_error(C, t, "a bit-field has no address");
     if (!nd_islval(a)) cc_error(C, t, "this has no address");
     if (a->op == N_SWZ && ty_lanes(a->ty) > 1) cc_error(C, t, "several components have no address");
     if (a->op == N_DEREF) return nd_rval(C, a->a);

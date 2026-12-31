@@ -46,3 +46,7 @@ update-revise:
 
 clean:
     rm -rf build
+
+# compare rhea with gcc on random C programs, e.g. `just fuzz 1000 3000`
+fuzz from="1" to="2000": build
+    @JOBS=$(nproc) bash tests/host/random.sh build/rcc/rhea build/fuzz {{from}} {{to}}

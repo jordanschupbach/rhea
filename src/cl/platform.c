@@ -3,6 +3,9 @@
 static int cpu_probe(cl_device_id d);
 static int cuda_probe(cl_device_id *d, int max);
 static int vk_probe(const char *want, cl_device_id *d, int max);
+static void vk_close(cl_device_id d);
+static void vk_end(void);
+static int vk_use(cl_device_id d, int by);
 
 /* RHEA_GPU: "vulkan" or "cuda", or a part of a device's name. Without it, all
    GPUs through Vulkan, and only if that finds none of NVIDIA's, through CUDA. */
@@ -17,6 +20,15 @@ static int gpu_probe(cl_device_id *d, int max) {
     return n + cuda_probe(d + n, max - n);
 }
 
+static atomic_int contexts; /* that exist */
+static void platform_exit(void) { /* devices that no context ever used are still open */
+    cl_uint i, n = ndevices;
+    if (atomic_load(&contexts)) return; /* a destructor that runs after this may use it */
+    ndevices = 0;
+    for (i = 0; i < n; i++) vk_close(devices[i]);
+    vk_end(); /* this ends the threads of the driver too */
+}
+
 static void platform_init_(void) {
     const char *want = getenv("RHEA_DEVICES"); /* "cpu", "gpu" or both: "cpu,gpu" */
     platform.dispatch = &dispatch;
@@ -26,6 +38,7 @@ static void platform_init_(void) {
         if (d && cpu_probe(d)) devices[ndevices++] = d; else free(d);
     }
     { cl_uint i; for (i = 0; i < ndevices; i++) { devices[i]->dispatch = &dispatch; devices[i]->index = (int)i; } }
+    atexit(platform_exit); /* after the drivers are loaded, so that it runs before what they do at the end */
 }
 static void platform_init(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, platform_init_); }
 
@@ -91,7 +104,7 @@ API(cl_int, clGetDeviceInfo, (cl_device_id d, cl_device_info what, size_t cap, v
     case CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS: INFO(cl_uint, 3);
     case CL_DEVICE_MAX_WORK_ITEM_SIZES: return info(d->maxitem, sizeof d->maxitem, cap, out, ret);
     case CL_DEVICE_MAX_WORK_GROUP_SIZE: INFO(size_t, d->maxgroup);
-    case CL_DEVICE_PREFERRED_WORK_GROUP_SIZE_MULTIPLE: INFO(size_t, d->host ? 1 : d->wave);
+    case CL_DEVICE_PREFERRED_WORK_GROUP_SIZE_MULTIPLE: INFO(size_t, d->host ? (d->simd && !d->single ? (size_t)d->simd : 1) : d->wave);
     case CL_DEVICE_PREFERRED_VECTOR_WIDTH_CHAR: case CL_DEVICE_PREFERRED_VECTOR_WIDTH_SHORT: case CL_DEVICE_PREFERRED_VECTOR_WIDTH_INT:
     case CL_DEVICE_PREFERRED_VECTOR_WIDTH_LONG: case CL_DEVICE_PREFERRED_VECTOR_WIDTH_FLOAT: case CL_DEVICE_PREFERRED_VECTOR_WIDTH_DOUBLE:
     case CL_DEVICE_NATIVE_VECTOR_WIDTH_CHAR: case CL_DEVICE_NATIVE_VECTOR_WIDTH_SHORT: case CL_DEVICE_NATIVE_VECTOR_WIDTH_INT:
@@ -207,7 +220,11 @@ API(cl_context, clCreateContext, (const cl_context_properties *props, cl_uint n,
     if (!dev || !n || (!notify && user)) FAIL(CL_INVALID_VALUE);
     for (i = 0; i < n; i++) if (!isdev(dev[i])) FAIL(CL_INVALID_DEVICE);
     if (!(c = obj_new(sizeof *c, MAGIC_CTX))) FAIL(CL_OUT_OF_HOST_MEMORY);
-    for (i = 0; i < n; i++) if (!ctx_has(c, dev[i])) c->dev[c->ndev++] = dev[i];
+    for (i = 0; i < n; i++) if (!ctx_has(c, dev[i])) {
+        if (vk_use(dev[i], 1)) { while (c->ndev) vk_use(c->dev[--c->ndev], -1); free(c); FAIL(CL_OUT_OF_RESOURCES); }
+        c->dev[c->ndev++] = dev[i];
+    }
+    atomic_fetch_add(&contexts, 1);
     if (np) { c->props = malloc(np * sizeof *props); if (c->props) { memcpy(c->props, props, np * sizeof *props); c->nprops = np; } }
     c->notify = notify;
     c->user = user;
@@ -228,12 +245,15 @@ API(cl_context, clCreateContextFromType, (const cl_context_properties *props, cl
 API(cl_int, clRetainContext, (cl_context c)) { if (!ISOBJ(c, MAGIC_CTX)) return CL_INVALID_CONTEXT; atomic_fetch_add(&c->ref, 1); return CL_SUCCESS; }
 API(cl_int, clReleaseContext, (cl_context c)) {
     Callback *b, *n;
+    cl_uint i;
     if (!ISOBJ(c, MAGIC_CTX)) return CL_INVALID_CONTEXT;
     if (atomic_fetch_sub(&c->ref, 1) > 1) return CL_SUCCESS;
     for (b = c->destroy; b; b = n) { n = b->next; ((void (CL_CALLBACK *)(cl_context, void *))b->fn)(c, b->user); free(b); }
     c->magic = 0;
+    for (i = 0; i < c->ndev; i++) vk_use(c->dev[i], -1);
     free(c->props);
     free(c);
+    atomic_fetch_sub(&contexts, 1);
     return CL_SUCCESS;
 }
 

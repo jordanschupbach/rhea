@@ -154,8 +154,8 @@ static int bi_native(CC *C, int m, int kind) { /* does the target have this func
 /* Chooses the implementation of a math function for one lane. */
 static void bi_impl(CC *C, Node *n, const char *name, int kind) {
     int m, pass;
+    if ((C->o->target == RH_GPU || C->o->simd) && !strcmp(name, "mad") && kind >= FLOAT) name = "fma";
     if (C->o->target == RH_GPU) { /* faster forms that are accurate enough */
-        if (!strcmp(name, "mad") && kind >= FLOAT) name = "fma";
         if (!strcmp(name, "rsqrt") && kind == FLOAT && !C->inprelude) name = "native_rsqrt"; /* measured: 1.51 units in the last place at worst */
     }
     if (!strcmp(name, "popcount")) { n->i = -1; return; }

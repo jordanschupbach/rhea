@@ -52,7 +52,8 @@ static void build_run(void *arg) {
     memset(&o, 0, sizeof o);
     o.target = j->dev->host ? RH_CPU : RH_GPU;
     o.weak_div = j->dev->weak;
-    o.soft_math = soft && *soft == '1';
+    o.simd = j->dev->simd;
+    o.soft_math = o.simd || (soft && *soft == '1');
     o.check_only = j->want != CL_PROGRAM_BINARY_TYPE_EXECUTABLE;
     o.options = b->options;
     o.headers = j->headers;
