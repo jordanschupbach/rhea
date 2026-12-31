@@ -1,0 +1,72 @@
+cmake_minimum_required(VERSION 3.20)
+project(rhea VERSION 0.1.0 LANGUAGES C)
+
+option(RHEA_SANITIZE "Build with the address and undefined behaviour sanitizers" OFF)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_EXTENSIONS ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+find_path(OPENCL_HEADERS CL/cl_icd.h HINTS $ENV{RHEA_OPENCL_HEADERS} REQUIRED
+          DOC "The directory with the Khronos headers in CL/")
+
+find_path(VULKAN_HEADERS vulkan/vulkan_core.h HINTS $ENV{RHEA_VULKAN_HEADERS} REQUIRED
+          DOC "The directory with the Khronos headers in vulkan/")
+
+# revise's rcc is a small compiler: it has no SSE intrinsics, which the Khronos
+# headers would use.
+execute_process(COMMAND ${CMAKE_C_COMPILER} --version OUTPUT_VARIABLE version ERROR_QUIET)
+if(version MATCHES "^rcc ")
+  set(RHEA_WITH_RCC ON)
+  add_compile_options(-U__SSE__ -U__SSE2__)
+else()
+  add_compile_options(-Wall -Wextra -Wno-unknown-pragmas -Wno-unused-parameter -Wno-missing-field-initializers)
+endif()
+if(RHEA_SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+# The built-in functions, as text in a header.
+set(gen ${CMAKE_BINARY_DIR}/gen)
+set(texts ${CMAKE_SOURCE_DIR}/src/cc/prelude.cl ${CMAKE_SOURCE_DIR}/src/cc/macros.cl)
+add_custom_command(OUTPUT ${gen}/cl_text.h
+  COMMAND ${CMAKE_COMMAND} -DOUT=${gen}/cl_text.h "-DFILES=${texts}" -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+  DEPENDS ${texts} cmake/embed.cmake VERBATIM)
+add_custom_target(cl_text DEPENDS ${gen}/cl_text.h)
+
+# The compiler, for OpenCL C.
+file(GLOB cc_parts CONFIGURE_DEPENDS src/cc/*.c src/cc/*.h)
+add_library(rhcc OBJECT src/cc/cc.c)
+target_include_directories(rhcc PRIVATE ${gen})
+add_dependencies(rhcc cl_text)
+set_property(SOURCE src/cc/cc.c APPEND PROPERTY OBJECT_DEPENDS "${cc_parts};${gen}/cl_text.h")
+
+add_executable(rhea src/driver/main.c $<TARGET_OBJECTS:rhcc>)
+target_include_directories(rhea PRIVATE src/cc)
+target_link_libraries(rhea PRIVATE m)
+
+# The OpenCL library, for direct linking or behind an ICD loader.
+file(GLOB cl_parts CONFIGURE_DEPENDS src/cl/*.c src/cl/*.h)
+add_library(OpenCL SHARED src/cl/opencl.c third_party/revise/rcc.c $<TARGET_OBJECTS:rhcc>)
+set_target_properties(OpenCL PROPERTIES VERSION 1.0.0 SOVERSION 1)
+target_include_directories(OpenCL PRIVATE src/cc third_party/revise ${OPENCL_HEADERS} ${VULKAN_HEADERS})
+target_link_libraries(OpenCL PRIVATE m dl pthread)
+set_property(SOURCE src/cl/opencl.c APPEND PROPERTY OBJECT_DEPENDS "${cl_parts};${CMAKE_SOURCE_DIR}/src/cc/rhcc.h")
+set_property(SOURCE third_party/revise/rcc.c PROPERTY COMPILE_OPTIONS -w)
+set_property(SOURCE src/cl/opencl.c PROPERTY COMPILE_OPTIONS -Wno-unused-parameter)
+
+enable_testing()
+include(tests/tests.cmake)
+
+# `cmake --install build/rcc --prefix DIR`: the library, the command, and the
+# file by which ICD loaders find the library.
+set(CMAKE_INSTALL_LIBDIR lib CACHE PATH "Where libraries go") # CMake cannot guess it with rcc
+include(GNUInstallDirs)
+install(TARGETS OpenCL rhea)
+install(CODE "file(WRITE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/etc/OpenCL/vendors/rhea.icd\" \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/libOpenCL.so.1\\n\")")

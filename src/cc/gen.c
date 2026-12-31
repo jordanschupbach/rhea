@@ -1,0 +1,1050 @@
+/* From syntax trees to IR. Every kernel becomes one function: the functions it
+   calls are generated in place. A vector is a row of registers, one per lane. */
+
+typedef struct { /* where a value is kept */
+    int isreg, r;      /* the first register, or the register with the address */
+    int64_t off;
+    int as, vol;
+    int un;            /* perhaps not aligned: in a packed structure */
+    int swz, nswz;     /* a selection of lanes */
+    uint8_t s[16];
+} LV;
+
+static int gx(CC *C, Node *n);
+static LV g_lval(CC *C, Node *n);
+static LV g_struct(CC *C, Node *n);
+static void g_stmt(CC *C, Node *n);
+static int g_call(CC *C, Node *n);
+
+/* ---- instructions ---- */
+
+static int ir_type(int kind) { static const uint8_t t[] = {0, U8, I8, U8, I16, U16, I32, U32, I64, U64, U16, F32, F64, U64}; return t[kind]; }
+static int ir_class(int t) { return t <= U32 ? I32 : t <= U64 ? I64 : t; }
+static int ir_optype(int kind) { int t = ir_type(kind); return t < I32 ? I32 : t; } /* the type to calculate in */
+static int ir_size(int t) { static const uint8_t s[] = {0, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8}; return s[t]; }
+
+static int g_regs(CC *C, int ty, int n) {
+    Func *f = C->f;
+    int r = f->nreg;
+    while (n-- > 0) { GROW(f->reg, f->nreg, f->creg); f->reg[f->nreg++] = (uint8_t)ir_class(ty); }
+    return r;
+}
+
+static Ins *g_ins(CC *C, int op, int ty, int d, int a, int b, int c) {
+    Func *f = C->f;
+    Ins *i;
+    GROW(f->ins, f->nins, f->cins);
+    i = &f->ins[f->nins++];
+    memset(i, 0, sizeof *i);
+    i->op = (uint8_t)op; i->ty = (uint8_t)ty;
+    i->d = d; i->a = a; i->b = b; i->c = c;
+    return i;
+}
+
+static int g_op(CC *C, int op, int ty, int a, int b) { int d = g_regs(C, ty, 1); g_ins(C, op, ty, d, a, b, 0)->mt = (uint8_t)ty; return d; }
+static int g_cmp(CC *C, int op, int ty, int a, int b) { int d = g_regs(C, I32, 1); g_ins(C, op, I32, d, a, b, 0)->mt = (uint8_t)ty; return d; }
+static int g_int(CC *C, int ty, int64_t v) { int d = g_regs(C, ty, 1); g_ins(C, I_ICONST, ir_class(ty), d, 0, 0, 0)->u.i = v; return d; }
+static int g_flo(CC *C, int ty, double v) { int d = g_regs(C, ty, 1); g_ins(C, I_FCONST, ty, d, 0, 0, 0)->u.f = v; return d; }
+static void g_mov(CC *C, int ty, int d, int s) { if (d != s) g_ins(C, I_MOV, ir_class(ty), d, s, 0, 0); }
+static int g_sel(CC *C, int ty, int c, int a, int b) { int d = g_regs(C, ty, 1); g_ins(C, I_SEL, ir_class(ty), d, c, a, b); return d; }
+static int g_ext(CC *C, int mt, int a) { int d; if (mt >= I32) return a; d = g_regs(C, I32, 1); g_ins(C, I_EXT, I32, d, a, 0, 0)->mt = (uint8_t)mt; return d; }
+static int g_cvt(CC *C, int from, int to, int a) { int d = g_regs(C, to, 1); g_ins(C, I_CVT, to, d, a, 0, 0)->mt = (uint8_t)from; return d; }
+static int g_bits(CC *C, int to, int a) { int d = g_regs(C, to, 1); g_ins(C, I_BITS, ir_class(to), d, a, 0, 0); return d; }
+static int g_ctx(CC *C, int what) { int d = g_regs(C, U64, 1); g_ins(C, I_CTX, I64, d, 0, 0, 0)->u.i = what; return d; }
+static int g_math(CC *C, int m, int ty, int a, int b, int c) { int d = g_regs(C, ty, 1); g_ins(C, I_MATH, ty, d, a, b, c)->sub = (uint8_t)m; return d; }
+
+static int g_label(CC *C) { return ++C->f->nlabel; }
+static void g_place(CC *C, int l) { g_ins(C, I_LABEL, 0, 0, 0, 0, 0)->u.i = l; }
+static void g_jmp(CC *C, int l) { g_ins(C, I_JMP, 0, 0, 0, 0, 0)->u.i = l; }
+static void g_br(CC *C, int r, int l, int sense) { g_ins(C, sense ? I_BR : I_BRZ, 0, 0, r, 0, 0)->u.i = l; }
+
+static int g_load1(CC *C, int mt, int as, int a, int64_t off, int vol) {
+    int d = g_regs(C, mt, 1);
+    Ins *i = g_ins(C, I_LOAD, ir_class(mt), d, a, 0, 0);
+    i->mt = (uint8_t)mt; i->as = (uint8_t)as; i->vol = (uint8_t)vol; i->u.i = off;
+    return d;
+}
+static void g_store1(CC *C, int mt, int as, int a, int64_t off, int v, int vol) {
+    Ins *i = g_ins(C, I_STORE, ir_class(mt), 0, a, v, 0);
+    i->mt = (uint8_t)mt; i->as = (uint8_t)as; i->vol = (uint8_t)vol; i->u.i = off;
+}
+
+static int g_slot(CC *C, int64_t size, int align) { /* its number + 1 */
+    Func *f = C->f;
+    GROW(f->slot, f->nslot, f->cslot);
+    f->slot[f->nslot].size = size ? size : 1;
+    f->slot[f->nslot].align = align < 8 ? 8 : align;
+    return ++f->nslot;
+}
+static int g_slotaddr(CC *C, int s) { int d = g_regs(C, U64, 1); g_ins(C, I_SLOT, I64, d, 0, 0, 0)->u.i = s - 1; return d; }
+
+/* ---- memory ---- */
+
+static LV lv_mem(int r, int as) { LV l; memset(&l, 0, sizeof l); l.r = r; l.as = as; return l; }
+static LV lv_slot(CC *C, Type *ty) { return lv_mem(g_slotaddr(C, g_slot(C, ty_size(C, NULL, ty), ty_align(C, NULL, ty))), RH_PRIVATE); }
+
+static int g_addr(CC *C, LV l, int elem) { /* the address as a register */
+    int64_t off = l.off + (l.swz ? l.s[0] * elem : 0);
+    return off ? g_op(C, O_ADD, U64, l.r, g_int(C, I64, off)) : l.r;
+}
+
+/* Some targets cannot read or write at addresses that are not aligned. */
+static int g_unaligned(CC *C, LV *l, int sz) { return l->un && sz > 1 && C->o->target == RH_GPU; }
+
+static int g_loadbytes(CC *C, LV l, int mt, int64_t off) {
+    int sz = ir_size(mt), it = sz == 8 ? U64 : U32, i, v = 0;
+    for (i = 0; i < sz; i++) {
+        int b = g_load1(C, U8, l.as, l.r, off + i, l.vol);
+        if (sz == 8) b = g_cvt(C, U32, U64, b);
+        if (i) b = g_op(C, O_SHL, it, b, g_int(C, I32, i * 8));
+        v = i ? g_op(C, O_OR, it, v, b) : b;
+    }
+    return mt >= F32 ? g_bits(C, mt, v) : g_ext(C, mt, v);
+}
+
+static void g_storebytes(CC *C, LV l, int mt, int64_t off, int v) {
+    int sz = ir_size(mt), i;
+    if (mt >= F32) v = g_bits(C, sz == 8 ? I64 : I32, v);
+    for (i = 0; i < sz; i++) {
+        int b = i ? g_op(C, O_SHR, sz == 8 ? U64 : U32, v, g_int(C, I32, i * 8)) : v;
+        g_store1(C, U8, l.as, l.r, off + i, sz == 8 ? g_cvt(C, U64, U32, b) : b, l.vol);
+    }
+}
+
+static int g_load(CC *C, LV l, Type *ty) { /* a scalar or vector */
+    int n = ty_lanes(ty), mt = ir_type(ty_elem(ty)->kind), sz = ir_size(mt), i, r;
+    if (l.isreg) {
+        if (!l.swz) return l.r;
+        if (n == 1) return l.r + l.s[0];
+        r = g_regs(C, mt, n);
+        for (i = 0; i < n; i++) g_mov(C, mt, r + i, l.r + l.s[i]);
+        return r;
+    }
+    if (g_unaligned(C, &l, sz)) {
+        r = g_regs(C, mt, n);
+        for (i = 0; i < n; i++) g_mov(C, mt, r + i, g_loadbytes(C, l, mt, l.off + (l.swz ? l.s[i] : i) * sz));
+        return r;
+    }
+    r = g_regs(C, mt, n);
+    for (i = 0; i < n; i++) {
+        Ins *p = g_ins(C, I_LOAD, ir_class(mt), r + i, l.r, 0, 0);
+        p->mt = (uint8_t)mt; p->as = (uint8_t)l.as; p->vol = (uint8_t)l.vol;
+        p->u.i = l.off + (l.swz ? l.s[i] : i) * sz;
+    }
+    return r;
+}
+
+static void g_store(CC *C, LV l, Type *ty, int v) {
+    int n = ty_lanes(ty), mt = ir_type(ty_elem(ty)->kind), sz = ir_size(mt), i;
+    if (l.isreg && l.swz && n > 1 && v < l.r + 16 && v + n > l.r) { /* v = v.yx */
+        int t = g_regs(C, mt, n);
+        for (i = 0; i < n; i++) g_mov(C, mt, t + i, v + i);
+        v = t;
+    }
+    for (i = 0; i < n; i++) {
+        int k = l.swz ? l.s[i] : i;
+        if (l.isreg) g_mov(C, mt, l.r + k, v + i);
+        else if (g_unaligned(C, &l, sz)) g_storebytes(C, l, mt, l.off + k * sz, v + i);
+        else g_store1(C, mt, l.as, l.r, l.off + k * sz, v + i, l.vol);
+    }
+}
+
+static void g_copy(CC *C, LV d, LV s, int64_t size, int align) {
+    static const uint8_t mt[] = {0, U8, U16, 0, U32, 0, 0, 0, U64};
+    int w = d.un || s.un ? 1 : align >= 8 ? 8 : align >= 4 ? 4 : align >= 2 ? 2 : 1;
+    int64_t i = 0;
+    if (size / w > 64) { /* a loop */
+        int n = g_regs(C, I64, 1), l = g_label(C), da = g_addr(C, d, 0), sa = g_addr(C, s, 0), one = g_int(C, I64, w), end = g_int(C, I64, size / w * w);
+        g_ins(C, I_ICONST, I64, n, 0, 0, 0)->u.i = 0;
+        g_place(C, l);
+        g_store1(C, mt[w], d.as, g_op(C, O_ADD, U64, da, n), 0, g_load1(C, mt[w], s.as, g_op(C, O_ADD, U64, sa, n), 0, 0), 0);
+        g_ins(C, O_ADD, I64, n, n, one, 0)->mt = I64;
+        g_br(C, g_cmp(C, O_LT, I64, n, end), l, 1);
+        i = size / w * w;
+        d.r = da; s.r = sa; d.off = s.off = 0;
+    }
+    for (; i < size; i += w) {
+        while (i + w > size) w /= 2;
+        g_store1(C, mt[w], d.as, d.r, d.off + i, g_load1(C, mt[w], s.as, s.r, s.off + i, s.vol), d.vol);
+    }
+}
+
+static void g_zero(CC *C, LV d, int64_t size) {
+    int64_t i = 0;
+    int w = 8, z8 = g_int(C, I64, 0), z4 = 0;
+    if (size / 8 > 64) {
+        int n = g_regs(C, I64, 1), l = g_label(C), da = g_addr(C, d, 0), one = g_int(C, I64, 8), end = g_int(C, I64, size / 8 * 8);
+        g_ins(C, I_ICONST, I64, n, 0, 0, 0)->u.i = 0;
+        g_place(C, l);
+        g_store1(C, U64, d.as, g_op(C, O_ADD, U64, da, n), 0, z8, 0);
+        g_ins(C, O_ADD, I64, n, n, one, 0)->mt = I64;
+        g_br(C, g_cmp(C, O_LT, I64, n, end), l, 1);
+        i = size / 8 * 8;
+        d.r = da; d.off = 0;
+    }
+    for (; i < size; i += w) {
+        static const uint8_t mt[] = {0, U8, U16, 0, U32, 0, 0, 0, U64};
+        while (i + w > size) w /= 2;
+        if (w < 8 && !z4) z4 = g_int(C, I32, 0);
+        g_store1(C, mt[w], d.as, d.r, d.off + i, w == 8 ? z8 : z4, 0);
+    }
+}
+
+/* ---- variables ---- */
+
+static void g_var(CC *C, Sym *s) { /* makes room for a variable of the current function */
+    int64_t size = ty_size(C, s->tok, s->ty);
+    int al = ty_align(C, s->tok, s->ty);
+    s->reg = s->slot = 0;
+    if (s->ty->as == RH_LOCAL) {
+        C->localsize = (int)ALIGN(C->localsize, al);
+        s->slot = C->localsize;
+        C->localsize += (int)size;
+    } else if (s->addrtaken || s->ty->kind == STRUCT || s->ty->kind == ARRAY || s->ty->q & Q_VOLATILE) s->slot = g_slot(C, size, al);
+    else s->reg = g_regs(C, ir_type(ty_elem(s->ty)->kind), ty_lanes(s->ty));
+}
+
+static LV g_symlv(CC *C, Sym *s, Tok *t) {
+    LV l;
+    int d;
+    if (s->isglobal || s->global) {
+        if (!s->global) { /* defined in another source */
+            Sym *q;
+            for (q = C->externs; q; q = q->next) if (q->name == s->name && q->global && !q->isstatic) break;
+            if (!q) cc_error(C, t, "'%s' is not defined", s->name->s);
+            s->global = q->global;
+        }
+        C->glob[s->global - 1].used = 1;
+        d = g_regs(C, U64, 1);
+        g_ins(C, I_GLOBAL, I64, d, 0, 0, 0)->u.i = s->global - 1;
+        return lv_mem(d, RH_CONSTANT);
+    }
+    if (s->ty->as == RH_LOCAL) {
+        d = g_regs(C, U64, 1);
+        g_ins(C, I_LOCAL, I64, d, 0, 0, 0)->u.i = s->slot;
+        l = lv_mem(d, RH_LOCAL);
+    } else if (s->slot) l = lv_mem(g_slotaddr(C, s->slot), RH_PRIVATE);
+    else { l = lv_mem(s->reg, 0); l.isreg = 1; }
+    l.vol = (s->ty->q & Q_VOLATILE) != 0;
+    return l;
+}
+
+static void g_init(CC *C, Sym *s) {
+    LV l = g_symlv(C, s, s->tok);
+    Init *i;
+    if (l.isreg) { if (s->init) g_store(C, l, s->ty, gx(C, s->init->n)); return; }
+    if (s->ty->kind == STRUCT && s->init && !s->init->next && s->init->ty->kind == STRUCT && !s->init->off) {
+        g_copy(C, l, g_struct(C, s->init->n), ty_size(C, s->tok, s->ty), ty_align(C, s->tok, s->ty));
+        return;
+    }
+    if (s->ty->kind == STRUCT || s->ty->kind == ARRAY) g_zero(C, l, ty_size(C, s->tok, s->ty));
+    for (i = s->init; i; i = i->next) {
+        LV p = l;
+        p.off += i->off;
+        p.un = i->off % ty_align(C, s->tok, i->ty) != 0;
+        if (i->ty->kind == STRUCT) g_copy(C, p, g_struct(C, i->n), ty_size(C, s->tok, i->ty), ty_align(C, s->tok, i->ty));
+        else if (!(i->n->op == N_ICONST && i->n->i == 0 && s->ty->kind >= ARRAY && s->ty->kind != VEC)) g_store(C, p, i->ty, gx(C, i->n));
+    }
+}
+
+/* ---- conversions of one lane ---- */
+
+static int g_conv(CC *C, int r, int from, int to) { /* kinds of types, as a cast does it */
+    int f = ir_type(from), t = ir_type(to);
+    if (to == BOOL && from != BOOL) return g_cmp(C, O_NE, ir_optype(from), r, f >= F32 ? g_flo(C, f, 0) : g_int(C, f, 0));
+    if (f == t) return r;
+    if (f >= F32) {
+        if (t >= F32) return g_cvt(C, f, t, r);
+        return g_ext(C, t, g_cvt(C, f, t < I32 ? I32 : t, r));
+    }
+    if (t >= F32) return g_cvt(C, f < I32 ? I32 : f, t, r);
+    if (ir_class(f) == I64) return ir_class(t) == I64 ? r : g_ext(C, t, g_cvt(C, I64, I32, r));
+    if (ir_class(t) == I64) return g_cvt(C, f == U32 ? U32 : I32, t, r);
+    if (t >= I32 || (f == U8 && t > U8)) return r;
+    return g_ext(C, t, r);
+}
+
+static int g_inline(CC *C, Tok *t, Sym *fn, const LV *arg, LV *res);
+
+static int g_scalarcall(CC *C, Tok *t, Sym *fn, int a, int b, int c) { /* a function of the prelude */
+    LV v[3], res;
+    memset(v, 0, sizeof v);
+    v[0].isreg = v[1].isreg = v[2].isreg = 1;
+    v[0].r = a; v[1].r = b; v[2].r = c;
+    return g_inline(C, t, fn, v, &res);
+}
+
+static int64_t kindmin(int k) { return ty_isuns(k) ? 0 : k == CHAR ? -128 : k == SHORT ? -32768 : k == INT ? INT32_MIN : INT64_MIN; }
+static int64_t kindmax(int k) { static const int64_t m[] = {0, 1, 127, 255, 32767, 65535, INT32_MAX, UINT32_MAX, INT64_MAX, -1}; return m[k]; }
+
+static int g_convert(CC *C, Tok *tok, int r, int from, int to, int sat, int rnd) { /* convert_type_sat_rnd */
+    int f = ir_type(from), t = ir_type(to), v;
+    if (t >= F32) {
+        if (rnd > RND_RTE && !(from == FLOAT || (t == F64 && f < I64) || (t == F32 && f < I32) || from == to)) { /* a result that may be inexact */
+            Sym *s = bi_prelude(C, t == F32 ? "rndf" : "rndd", from < INT ? INT : from, 0);
+            return g_scalarcall(C, tok, s, r, g_int(C, I32, rnd), 0);
+        }
+        return g_conv(C, r, from, to);
+    }
+    if (f >= F32) {
+        static const uint8_t m[] = {0, M_RINT, 0, M_CEIL, M_FLOOR};
+        if (rnd && m[rnd]) r = g_math(C, m[rnd], f, r, 0, 0);
+        v = g_conv(C, r, from, to);
+        if (sat) {
+            int k = to;
+            double hi = k == ULONG ? 18446744073709551616.0 : k == LONG ? 9223372036854775808.0 : (double)kindmax(k) + 1, lo = k == LONG ? -9223372036854775808.0 : (double)kindmin(k);
+            v = g_sel(C, t, g_cmp(C, O_GE, f, r, g_flo(C, f, hi)), g_int(C, t, kindmax(k)), v);
+            v = g_sel(C, t, g_cmp(C, O_LT, f, r, g_flo(C, f, lo)), g_int(C, t, kindmin(k)), v);
+            v = g_sel(C, t, g_cmp(C, O_EQ, f, r, r), v, g_int(C, t, 0));
+        }
+        return v;
+    }
+    if (sat && from != to) {
+        int w = ty_isuns(from) ? U64 : I64;
+        v = g_conv(C, r, from, w == U64 ? ULONG : LONG);
+        if (w == I64 && kindmin(to) > kindmin(from)) v = g_sel(C, w, g_cmp(C, O_LT, I64, v, g_int(C, I64, kindmin(to))), g_int(C, I64, kindmin(to)), v);
+        if (to != ULONG && (uint64_t)kindmax(to) < (uint64_t)kindmax(from)) v = g_sel(C, w, g_cmp(C, O_GT, w, v, g_int(C, I64, kindmax(to))), g_int(C, I64, kindmax(to)), v);
+        return g_conv(C, v, w == U64 ? ULONG : LONG, to);
+    }
+    return g_conv(C, r, from, to);
+}
+
+/* ---- expressions ---- */
+
+static int g_bin1(CC *C, int op, int kind, int a, int b) { /* one lane; kind is that of the operands */
+    int t = ir_optype(kind);
+    if (ISCMP(op)) return g_cmp(C, op, t, a, b);
+    if (op == O_DIV && t >= F32 && C->o->weak_div) return g_scalarcall(C, NULL, bi_prelude(C, "div", kind, 0), a, b, 0);
+    return g_ext(C, ir_type(kind), g_op(C, op, t, a, b));
+}
+
+static int g_binary(CC *C, int op, Type *ty, int a, Type *bty, int b) { /* operands of type ty; b may differ for shifts */
+    int n = ty_lanes(ty), k = ty_elem(ty)->kind, i, r, rt, bstep = bty->kind == VEC;
+    if (op == O_SHL || op == O_SHR) { /* the count is taken modulo the size */
+        int m = 0, bk = ty_elem(bty)->kind, cnt = 0;
+        rt = ir_type(k);
+        r = g_regs(C, rt, n);
+        for (i = 0; i < n; i++) {
+            if (!i || bstep) {
+                cnt = g_conv(C, b + i, bk, INT);
+                if (!m) m = g_int(C, I32, ir_size(rt) * 8 - 1);
+                cnt = g_op(C, O_AND, I32, cnt, m);
+            }
+            g_mov(C, rt, r + i, g_bin1(C, op, k, a + i, cnt));
+        }
+        return r;
+    }
+    if (n == 1) return g_bin1(C, op, k, a, b);
+    rt = ISCMP(op) ? ir_type(ty_intof(k, 0)) : ir_type(k);
+    r = g_regs(C, rt, n);
+    for (i = 0; i < n; i++) {
+        int v = g_bin1(C, op, k, a + i, b + i);
+        if (ISCMP(op)) { /* true is all ones */
+            v = g_op(C, O_NEG, I32, v, 0);
+            if (rt == I64) v = g_cvt(C, I32, I64, v);
+        }
+        g_mov(C, rt, r + i, v);
+    }
+    return r;
+}
+
+/* Is it better to calculate n always than to jump around it? Only on GPUs, for a
+   few steps on scalars without any effect; *cost is how many may be left. */
+static int g_cheap(CC *C, Node *n, int *cost) {
+    if (C->o->target != RH_GPU || n->ty->kind < BOOL || (n->ty->kind > DOUBLE && n->ty->kind != PTR) || --*cost < 0) return 0;
+    switch (n->op) {
+    case N_ICONST: case N_FCONST: ++*cost; return 1;
+    case N_VAR: ++*cost; return n->sym->reg && !n->sym->slot && !n->sym->global && !n->sym->isglobal && !(n->ty->q & Q_VOLATILE);
+    case N_CAST: case N_UN: case N_LNOT: return g_cheap(C, n->a, cost);
+    case N_BIN: return n->sub != O_DIV && n->sub != O_REM && g_cheap(C, n->a, cost) && g_cheap(C, n->b, cost);
+    case N_LAND: case N_LOR: return g_cheap(C, n->a, cost) && g_cheap(C, n->b, cost);
+    case N_COND: return g_cheap(C, n->c, cost) && g_cheap(C, n->a, cost) && g_cheap(C, n->b, cost);
+    }
+    return 0;
+}
+static int g_isbool(Node *n) { return (n->op == N_BIN && ISCMP(n->sub)) || n->op == N_LNOT || n->op == N_LAND || n->op == N_LOR; }
+static int g_truth(CC *C, Node *n) { /* 0 or 1 */
+    int r = gx(C, n), t = ir_optype(n->ty->kind);
+    return g_isbool(n) ? r : g_cmp(C, O_NE, t, r, t >= F32 ? g_flo(C, t, 0) : g_int(C, t, 0));
+}
+static int g_both(CC *C, Node *n) { int cost = 8; return (n->op == N_LAND || n->op == N_LOR) && g_cheap(C, n->b, &cost); } /* && and || without a jump */
+
+static void g_branch(CC *C, Node *n, int l, int sense) { /* jumps to l if n is true, or false */
+    int m;
+    switch (n->op) {
+    case N_ICONST: if ((n->i != 0) == sense) g_jmp(C, l); return;
+    case N_LNOT: g_branch(C, n->a, l, !sense); return;
+    case N_LAND: case N_LOR:
+        if (g_both(C, n)) break;
+        if ((n->op == N_LOR) == sense) { g_branch(C, n->a, l, sense); g_branch(C, n->b, l, sense); return; }
+        m = g_label(C);
+        g_branch(C, n->a, m, !sense);
+        g_branch(C, n->b, l, sense);
+        g_place(C, m);
+        return;
+    }
+    g_br(C, gx(C, n), l, sense);
+}
+
+static Type *memty(Node *n) { return n->cty && n->op != N_ASGOP ? n->cty : n->ty; }
+
+static LV g_lval(CC *C, Node *n) {
+    LV l;
+    Type *ty = memty(n);
+    int i;
+    switch (n->op) {
+    case N_VAR: return g_symlv(C, n->sym, n->tok);
+    case N_COMPLIT: g_var(C, n->sym); g_init(C, n->sym); return g_symlv(C, n->sym, n->tok);
+    case N_STR:
+        C->glob[n->i].used = 1;
+        i = g_regs(C, U64, 1);
+        g_ins(C, I_GLOBAL, I64, i, 0, 0, 0)->u.i = n->i;
+        return lv_mem(i, RH_CONSTANT);
+    case N_DEREF: {
+        Node *p = n->a;
+        int64_t off = 0;
+        while (p->op == N_PADD && p->b->op == N_ICONST) { off += p->b->i * p->i; p = p->a; }
+        if (p->op == N_DECAY || p->op == N_ADDR) l = g_lval(C, p->a);
+        else l = lv_mem(gx(C, p), ty->as);
+        l.off += off;
+        l.vol |= (ty->q & Q_VOLATILE) != 0;
+        return l;
+    }
+    case N_MEMBER:
+        l = nd_islval(n->a) ? g_lval(C, n->a) : g_struct(C, n->a);
+        l.off += n->i;
+        if (n->a->ty->rec->packed) l.un = 1;
+        l.vol |= (ty->q & Q_VOLATILE) != 0;
+        return l;
+    case N_SWZ: {
+        LV b;
+        if (nd_islval(n->a)) b = g_lval(C, n->a);
+        else { b = lv_mem(gx(C, n->a), 0); b.isreg = 1; }
+        l = b;
+        l.swz = 1;
+        for (i = 0; i < 16; i++) l.s[i] = b.swz ? b.s[n->swz[i] & 15] : n->swz[i];
+        if (!l.isreg && ty->kind != VEC) { l.off += l.s[0] * ir_size(ir_type(ty->kind)); l.swz = 0; }
+        else if (l.isreg && ty_lanes(n->a->ty) == 3) for (i = 0; i < ty_lanes(ty); i++) if (l.s[i] > 2) l.s[i] = 2; /* .hi of a vec3 has no last value */
+        return l;
+    }
+    }
+    cc_error(C, n->tok, "this cannot be used here");
+    return lv_mem(0, 0);
+}
+
+static LV g_struct(CC *C, Node *n) { /* a structure: where it is in memory */
+    LV l, res;
+    int a, b;
+    switch (n->op) {
+    case N_COMMA: gx(C, n->a); return g_struct(C, n->b);
+    case N_ASSIGN: res = g_struct(C, n->b); l = g_lval(C, n->a); g_copy(C, l, res, ty_size(C, n->tok, n->ty), ty_align(C, n->tok, n->ty)); return l;
+    case N_COND:
+        l = lv_slot(C, n->ty);
+        a = g_label(C); b = g_label(C);
+        g_branch(C, n->c, a, 0);
+        g_copy(C, l, g_struct(C, n->a), ty_size(C, n->tok, n->ty), ty_align(C, n->tok, n->ty));
+        g_jmp(C, b);
+        g_place(C, a);
+        g_copy(C, l, g_struct(C, n->b), ty_size(C, n->tok, n->ty), ty_align(C, n->tok, n->ty));
+        g_place(C, b);
+        return l;
+    case N_CALL: return lv_mem(g_call(C, n), RH_PRIVATE);
+    }
+    return g_lval(C, n);
+}
+
+static Sym *g_resolve(CC *C, Sym *s, Tok *t) {
+    Sym *q;
+    if (s->body) return s;
+    for (q = C->funcs; q; q = q->next) if (q->name == s->name && q->body && !q->isstatic) return q;
+    cc_error(C, t, "'%s' is not defined", s->name->s);
+    return s;
+}
+
+/* Generates the body of fn in place. Returns the register of the result; the
+   address of it for a structure. */
+static int g_inline(CC *C, Tok *t, Sym *fn, const LV *arg, LV *res) {
+    int brk = C->brk, cont = C->cont, retlab = C->retlab, retreg = C->retreg, i, r = 0;
+    Type *retty = C->retty;
+    Sym *p, *l;
+    (void)res;
+    fn = g_resolve(C, fn, t);
+    if (fn->busy) cc_error(C, t, "'%s' calls itself, which OpenCL C does not allow", fn->name->s);
+    fn->busy = 1;
+    C->nofuse += fn->prelude; /* some of our own functions depend on the rounding of products */
+    for (i = 0, p = fn->params; p; p = p->next, i++) {
+        LV d;
+        g_var(C, p);
+        d = g_symlv(C, p, t);
+        if (p->ty->kind == STRUCT) g_copy(C, d, arg[i], ty_size(C, t, p->ty), ty_align(C, t, p->ty));
+        else g_store(C, d, p->ty, g_load(C, arg[i], p->ty));
+    }
+    for (l = fn->labels; l; l = l->next) l->reg = g_label(C);
+    C->retty = fn->ty->base;
+    C->retlab = g_label(C);
+    if (C->retty->kind == STRUCT) r = lv_slot(C, C->retty).r;
+    else if (C->retty->kind != VOID) r = g_regs(C, ir_type(ty_elem(C->retty)->kind), ty_lanes(C->retty));
+    C->retreg = r;
+    g_stmt(C, fn->body);
+    g_place(C, C->retlab);
+    C->brk = brk; C->cont = cont; C->retlab = retlab; C->retreg = retreg; C->retty = retty;
+    fn->busy = 0;
+    C->nofuse -= fn->prelude;
+    return r;
+}
+
+static int g_call(CC *C, Node *n) {
+    LV arg[64];
+    Node *a;
+    int i = 0;
+    for (a = n->a; a; a = a->next, i++) {
+        if (i == 64) cc_error(C, n->tok, "too many arguments");
+        if (a->ty->kind == STRUCT) arg[i] = g_struct(C, a);
+        else { memset(&arg[i], 0, sizeof arg[i]); arg[i].isreg = 1; arg[i].r = gx(C, a); }
+    }
+    return g_inline(C, n->tok, n->sym, arg, NULL);
+}
+
+static int g_wi(CC *C, int what, int d) { /* a work-item function for dimension d */
+    int t = U64;
+    switch (what) {
+    case WI_GID: return g_op(C, O_ADD, t, g_op(C, O_ADD, t, g_op(C, O_MUL, t, g_ctx(C, CX_GROUP + d), g_ctx(C, CX_LSIZE + d)), g_ctx(C, CX_LID + d)), g_ctx(C, CX_OFFSET + d));
+    case WI_GSIZE: return g_op(C, O_MUL, t, g_ctx(C, CX_NGROUPS + d), g_ctx(C, CX_LSIZE + d));
+    case WI_LID: return g_ctx(C, CX_LID + d);
+    case WI_LSIZE: return g_ctx(C, CX_LSIZE + d);
+    case WI_GROUP: return g_ctx(C, CX_GROUP + d);
+    case WI_NGROUPS: return g_ctx(C, CX_NGROUPS + d);
+    case WI_OFFSET: return g_ctx(C, CX_OFFSET + d);
+    case WI_GLIN: {
+        int s = g_op(C, O_SUB, t, g_wi(C, WI_GID, 2), g_ctx(C, CX_OFFSET + 2));
+        s = g_op(C, O_ADD, t, g_op(C, O_MUL, t, s, g_wi(C, WI_GSIZE, 1)), g_op(C, O_SUB, t, g_wi(C, WI_GID, 1), g_ctx(C, CX_OFFSET + 1)));
+        return g_op(C, O_ADD, t, g_op(C, O_MUL, t, s, g_wi(C, WI_GSIZE, 0)), g_op(C, O_SUB, t, g_wi(C, WI_GID, 0), g_ctx(C, CX_OFFSET)));
+    }
+    case WI_LLIN: {
+        int s = g_op(C, O_ADD, t, g_op(C, O_MUL, t, g_ctx(C, CX_LID + 2), g_ctx(C, CX_LSIZE + 1)), g_ctx(C, CX_LID + 1));
+        return g_op(C, O_ADD, t, g_op(C, O_MUL, t, s, g_ctx(C, CX_LSIZE)), g_ctx(C, CX_LID));
+    }
+    }
+    return g_cvt(C, I64, I32, g_ctx(C, CX_DIM));
+}
+
+static void g_barrier(CC *C, int64_t flags) { g_ins(C, I_BARRIER, 0, 0, 0, 0, 0)->u.i = flags; C->barrier = 1; }
+
+static int g_atomic(CC *C, int op, int mt, int as, int a, int b, int c) {
+    int d = g_regs(C, mt, 1);
+    Ins *i = g_ins(C, I_ATOM, ir_class(mt), d, a, b, c);
+    i->mt = (uint8_t)mt; i->as = (uint8_t)as; i->sub = (uint8_t)op;
+    return d;
+}
+
+static int g_printf(CC *C, Node *n) { /* a record in the buffer: size in words, format, then 8 bytes for each number */
+    int v[256], nv = 0, i, end = g_label(C), res = g_regs(C, I32, 1), buf, off, fits, at;
+    Node *a;
+    C->printfs = 1;
+    for (a = n->a; a; a = a->next) {
+        int k = ty_elem(a->ty)->kind, r = gx(C, a);
+        for (i = 0; i < ty_lanes(a->ty); i++) {
+            int x = r + i;
+            if (nv == 256) cc_error(C, n->tok, "too many arguments");
+            if (k == FLOAT) x = g_cvt(C, F32, F64, x);
+            else if (k <= UINT) x = g_conv(C, x, k, ty_isuns(k) ? ULONG : LONG);
+            v[nv++] = k >= FLOAT && k != PTR ? g_bits(C, I64, x) : x;
+        }
+    }
+    /* the buffer begins with the bytes used and its size, both 32 bits */
+    g_ins(C, I_ICONST, I32, res, 0, 0, 0)->u.i = -1;
+    buf = g_ctx(C, CX_PRINTF);
+    off = g_atomic(C, AT_ADD, U32, RH_GLOBAL, buf, g_int(C, I32, 8 + nv * 8), 0);
+    fits = g_cmp(C, O_LE, U32, g_op(C, O_ADD, U32, off, g_int(C, I32, 8 + nv * 8)), g_load1(C, U32, RH_GLOBAL, buf, 4, 0));
+    g_br(C, fits, end, 0);
+    at = g_op(C, O_ADD, U64, buf, g_cvt(C, U32, U64, off));
+    g_store1(C, U32, RH_GLOBAL, at, 0, g_int(C, I32, 2 + nv * 2), 0);
+    g_store1(C, U32, RH_GLOBAL, at, 4, g_int(C, I32, n->i), 0);
+    for (i = 0; i < nv; i++) g_store1(C, U64, RH_GLOBAL, at, 8 + i * 8, v[i], 0);
+    g_ins(C, I_ICONST, I32, res, 0, 0, 0)->u.i = 0;
+    g_place(C, end);
+    return res;
+}
+
+static int g_bitop(CC *C, Node *n, int a, int b) { /* popcount, clz and mul_hi for one lane */
+    int k = n->label, t = ir_type(k), bits = ir_size(t) * 8, w = bits == 64 ? U64 : U32, d;
+    if (n->i == -3) {
+        if (bits >= 32) return g_op(C, I_MULHI, t, a, b);
+        return g_ext(C, t, g_op(C, O_SHR, I32, g_op(C, O_MUL, I32, a, b), g_int(C, I32, bits)));
+    }
+    a = g_conv(C, a, k, ty_intof(k, 1));
+    d = g_regs(C, I32, 1);
+    g_ins(C, n->i == -1 ? I_POPC : I_CLZ, I32, d, a, 0, 0)->mt = (uint8_t)w;
+    if (n->i == -2 && bits < 32) d = g_op(C, O_SUB, I32, d, g_int(C, I32, 32 - bits));
+    return g_conv(C, d, INT, k);
+}
+
+static int g_builtin(CC *C, Node *n) {
+    Node *a = n->a, *b = a ? a->next : NULL, *c = b ? b->next : NULL;
+    int i, r, lanes, k, x, y, z;
+    switch (n->sub) {
+    case B_ELEM: {
+        int arg[4], nargs = 0, step[4];
+        Node *p, *an[4];
+        lanes = a ? ty_lanes(a->ty) : 1;
+        for (p = a; p; p = p->next) { an[nargs] = p; step[nargs] = p->ty->kind == VEC; arg[nargs++] = gx(C, p); }
+        k = ir_type(ty_elem(n->ty)->kind);
+        r = g_regs(C, k, lanes);
+        for (i = 0; i < lanes; i++) {
+            LV v[4];
+            int j;
+            if (n->i < 0) x = g_bitop(C, n, arg[0] + i, nargs > 1 ? arg[1] + i : 0);
+            else if (!n->sym) x = g_math(C, (int)n->i, ir_type(n->label), arg[0] + i, nargs > 1 ? arg[1] + i : 0, nargs > 2 ? arg[2] + i : 0);
+            else {
+                int out = -1;
+                LV tmp = lv_mem(0, 0);
+                memset(v, 0, sizeof v);
+                for (j = 0; j < nargs; j++) {
+                    v[j].isreg = 1;
+                    v[j].r = arg[j] + (step[j] ? i : 0);
+                    if (an[j]->ty->kind == PTR) { out = j; tmp = lv_slot(C, ty_elem(an[j]->ty->base)); v[j].r = tmp.r; } /* a second result */
+                }
+                x = g_inline(C, n->tok, n->sym, v, NULL);
+                if (out >= 0) {
+                    Type *e = ty_plain(C, ty_elem(an[out]->ty->base));
+                    LV d = lv_mem(arg[out], an[out]->ty->base->as);
+                    d.off = i * ty_size(C, n->tok, e);
+                    g_store(C, d, e, g_load(C, tmp, e));
+                }
+            }
+            if (n->post) { x = g_op(C, O_NEG, I32, x, 0); if (k == I64) x = g_cvt(C, I32, I64, x); }
+            g_mov(C, k, r + i, x);
+        }
+        return r;
+    }
+    case B_WI: {
+        int isone = n->i == WI_GSIZE || n->i == WI_LSIZE || n->i == WI_NGROUPS;
+        if (!a) return g_wi(C, (int)n->i, 0);
+        if (a->op == N_ICONST) return a->i > 2 || a->i < 0 ? g_int(C, I64, isone) : g_wi(C, (int)n->i, (int)a->i);
+        x = gx(C, a);
+        r = g_int(C, I64, isone);
+        for (i = 0; i < 3; i++) r = g_sel(C, I64, g_cmp(C, O_EQ, I32, x, g_int(C, I32, i)), g_wi(C, (int)n->i, i), r);
+        return r;
+    }
+    case B_BARRIER: gx(C, a); g_barrier(C, a->op == N_ICONST ? a->i : 3); return 0;
+    case B_FENCE: gx(C, a); g_ins(C, I_FENCE, 0, 0, 0, 0, 0)->u.i = a->op == N_ICONST ? a->i : 3; return 0;
+    case B_ANY: case B_ALL:
+        lanes = ty_lanes(a->ty);
+        k = ty_elem(a->ty)->kind;
+        x = gx(C, a);
+        for (r = x, i = 1; i < lanes; i++) r = g_op(C, n->sub == B_ANY ? O_OR : O_AND, ir_optype(k), r, x + i);
+        y = ir_size(ir_type(k)) * 8 - 1; /* the highest bit counts */
+        r = g_op(C, O_AND, I32, k >= LONG ? g_cvt(C, I64, I32, g_op(C, O_SHR, U64, r, g_int(C, I32, y))) : g_op(C, O_SHR, U32, r, g_int(C, I32, y)), g_int(C, I32, 1));
+        return r;
+    case B_VLOAD: case B_VLOADH: case B_VSTORE: case B_VSTOREH: {
+        int st = n->sub == B_VSTORE || n->sub == B_VSTOREH, half = n->sub == B_VLOADH || n->sub == B_VSTOREH, v = 0, as, mt, vol;
+        Type *ty = st ? a->ty : n->ty, *pt;
+        if (st) { v = gx(C, a); a = b; b = c; }
+        pt = b->ty->base;
+        as = pt->as; vol = (pt->q & Q_VOLATILE) != 0;
+        k = ty_elem(ty)->kind;
+        mt = half ? U16 : ir_type(pt->kind);
+        lanes = ty_lanes(ty);
+        x = gx(C, a);
+        y = gx(C, b);
+        y = g_op(C, O_ADD, U64, y, g_op(C, O_MUL, U64, x, g_int(C, I64, n->label * ir_size(mt))));
+        r = st ? 0 : g_regs(C, ir_type(k), lanes);
+        for (i = 0; i < lanes; i++) {
+            if (st) g_store1(C, mt, as, y, i * ir_size(mt), half ? g_scalarcall(C, n->tok, n->sym, v + i, g_int(C, I32, n->i), 0) : v + i, vol);
+            else {
+                z = g_load1(C, mt, as, y, i * ir_size(mt), vol);
+                g_mov(C, ir_type(k), r + i, half ? g_scalarcall(C, n->tok, n->sym, z, 0, 0) : z);
+            }
+        }
+        return r;
+    }
+    case B_ATOMIC: {
+        int mt = ir_type(n->ty->kind), as = a->ty->base->as;
+        x = gx(C, a);
+        y = gx(C, b);
+        z = c ? gx(C, c) : 0;
+        if (mt == F32) return g_bits(C, F32, g_atomic(C, (int)n->i, U32, as, x, g_bits(C, I32, y), 0));
+        return g_atomic(C, (int)n->i, mt, as, x, y, z);
+    }
+    case B_COPY: case B_SCOPY: { /* done by the first work-item; waiting for the event is a barrier */
+        Node *cnt = c, *stride = n->sub == B_SCOPY ? c->next : NULL;
+        int dst = gx(C, a), src = gx(C, b), num = gx(C, cnt), s = stride ? gx(C, stride) : 0, sz = g_int(C, I64, n->i), idx = g_regs(C, I64, 1);
+        int end = g_label(C), loop = g_label(C), id, ds = sz, ss = sz;
+        LV d, q;
+        if (stride) { /* the stride belongs to the global side */
+            if (a->ty->base->as == RH_GLOBAL) ds = g_op(C, O_MUL, U64, s, sz); else ss = g_op(C, O_MUL, U64, s, sz);
+        }
+        id = g_op(C, O_OR, I64, g_op(C, O_OR, I64, g_ctx(C, CX_LID), g_ctx(C, CX_LID + 1)), g_ctx(C, CX_LID + 2));
+        g_br(C, g_cmp(C, O_NE, I64, id, g_int(C, I64, 0)), end, 1);
+        g_ins(C, I_ICONST, I64, idx, 0, 0, 0)->u.i = 0;
+        g_place(C, loop);
+        g_br(C, g_cmp(C, O_GE, U64, idx, num), end, 1);
+        d = lv_mem(g_op(C, O_ADD, U64, dst, g_op(C, O_MUL, U64, idx, ds)), a->ty->base->as);
+        q = lv_mem(g_op(C, O_ADD, U64, src, g_op(C, O_MUL, U64, idx, ss)), b->ty->base->as);
+        g_copy(C, d, q, n->i, n->label);
+        g_ins(C, O_ADD, I64, idx, idx, g_int(C, I64, 1), 0)->mt = I64;
+        g_jmp(C, loop);
+        g_place(C, end);
+        return g_int(C, I64, 1);
+    }
+    case B_WAIT: gx(C, a); gx(C, b); g_barrier(C, 3); return 0;
+    case B_PREFETCH: gx(C, a); gx(C, b); return 0;
+    case B_PRINTF: return g_printf(C, n);
+    case B_SHUFFLE: case B_SHUFFLE2: {
+        int two = n->sub == B_SHUFFLE2, m, mk, src = ty_lanes(a->ty), mt = ir_type(a->ty->base->kind);
+        Node *mask = two ? c : b;
+        Type *arr = ty_new(C, ARRAY, a->ty->base);
+        LV t;
+        if (src == 3) src = 4;
+        arr->len = src * 2;
+        t = lv_slot(C, arr);
+        x = gx(C, a);
+        for (i = 0; i < ty_lanes(a->ty); i++) g_store1(C, mt, 0, t.r, i * ir_size(mt), x + i, 0);
+        if (two) { x = gx(C, b); for (i = 0; i < ty_lanes(b->ty); i++) g_store1(C, mt, 0, t.r, (src + i) * ir_size(mt), x + i, 0); }
+        m = gx(C, mask);
+        mk = mask->ty->base->kind;
+        lanes = ty_lanes(n->ty);
+        r = g_regs(C, mt, lanes);
+        for (i = 0; i < lanes; i++) {
+            y = g_op(C, O_AND, I64, g_conv(C, m + i, mk, LONG), g_int(C, I64, src * (two ? 2 : 1) - 1));
+            y = g_op(C, O_ADD, U64, t.r, g_op(C, O_MUL, U64, y, g_int(C, I64, ir_size(mt))));
+            g_mov(C, mt, r + i, g_load1(C, mt, 0, y, 0, 0));
+        }
+        return r;
+    }
+    }
+    cc_error(C, n->tok, "this function is not supported");
+    return 0;
+}
+
+/* GPUs calculate x * y + z in one step, and OpenCL C allows that unless the
+   program says FP_CONTRACT OFF. Is n a product that can be used so? */
+static int g_canfuse(CC *C, int op, Node *n, Type *ty) {
+    int k = ty_elem(ty)->kind;
+    return C->o->target == RH_GPU && !C->nofuse && !C->nocontract && (op == O_ADD || op == O_SUB) && (k == FLOAT || k == DOUBLE)
+        && n->op == N_BIN && n->sub == O_MUL && ty_lanes(n->ty) == ty_lanes(ty) && ty_elem(n->ty)->kind == k && ty_same(n->a->ty, n->b->ty, 0);
+}
+static int g_fused(CC *C, Type *ty, int x, int y, int z, int negx, int negz) { /* +-x * y +- z */
+    int n = ty_lanes(ty), t = ir_type(ty_elem(ty)->kind), r = g_regs(C, t, n), i;
+    for (i = 0; i < n; i++) g_mov(C, t, r + i, g_math(C, M_FMA, t, negx ? g_op(C, O_NEG, t, x + i, 0) : x + i, y + i, negz ? g_op(C, O_NEG, t, z + i, 0) : z + i));
+    return r;
+}
+
+static int gx(CC *C, Node *n) { /* the value of n: its first register */
+    int a, b, r, i, lanes, k, t;
+    LV l;
+    if (n->ty->kind == STRUCT && n->op != N_CALL) { l = g_struct(C, n); return g_addr(C, l, 0); }
+    switch (n->op) {
+    case N_ICONST: return g_int(C, ir_type(n->ty->kind), n->i);
+    case N_FCONST: return g_flo(C, ir_type(n->ty->kind), n->f);
+    case N_VAR: case N_DEREF: case N_MEMBER: case N_COMPLIT: case N_SWZ: case N_STR:
+        l = g_lval(C, n);
+        if (n->ty->kind == ARRAY) return 0;
+        return g_load(C, l, n->ty);
+    case N_DECAY: return g_addr(C, nd_islval(n->a) ? g_lval(C, n->a) : g_struct(C, n->a), 0);
+    case N_ADDR: l = g_lval(C, n->a); return g_addr(C, l, l.swz ? ir_size(ir_type(ty_elem(n->a->ty)->kind)) : 0);
+    case N_CAST: a = gx(C, n->a); return n->ty->kind == VOID ? 0 : g_conv(C, a, n->a->ty->kind, n->ty->kind);
+    case N_CONVERT:
+        a = gx(C, n->a);
+        lanes = ty_lanes(n->ty);
+        t = ir_type(ty_elem(n->ty)->kind);
+        r = g_regs(C, t, lanes);
+        for (i = 0; i < lanes; i++) g_mov(C, t, r + i, g_convert(C, n->tok, a + i, ty_elem(n->a->ty)->kind, ty_elem(n->ty)->kind, n->sat, n->rnd));
+        return r;
+    case N_BITS: {
+        int from = ir_type(ty_elem(n->a->ty)->kind), src = ty_lanes(n->a->ty);
+        a = gx(C, n->a);
+        lanes = ty_lanes(n->ty);
+        t = ir_type(ty_elem(n->ty)->kind);
+        if (ir_size(from) == ir_size(t)) {
+            r = g_regs(C, t, lanes);
+            for (i = 0; i < lanes; i++) {
+                if (i >= src) { if (t >= F32) g_ins(C, I_FCONST, t, r + i, 0, 0, 0); else g_ins(C, I_ICONST, ir_class(t), r + i, 0, 0, 0); } /* vec3 to vec4 */
+                else g_mov(C, t, r + i, ir_class(from) != ir_class(t) ? g_bits(C, t, a + i) : g_ext(C, t, a + i));
+            }
+            return r;
+        }
+        l = lv_mem(g_slotaddr(C, g_slot(C, ty_size(C, n->tok, n->ty), 8)), RH_PRIVATE);
+        g_store(C, l, n->a->ty, a);
+        return g_load(C, l, n->ty);
+    }
+    case N_SPLAT:
+        a = gx(C, n->a);
+        t = ir_type(n->ty->base->kind);
+        r = g_regs(C, t, (int)n->ty->len);
+        for (i = 0; i < n->ty->len; i++) g_mov(C, t, r + i, a);
+        return r;
+    case N_VECLIT: {
+        Node *p;
+        int v[16], j = 0;
+        t = ir_type(n->ty->base->kind);
+        for (p = n->a; p; p = p->next) { a = gx(C, p); for (i = 0; i < ty_lanes(p->ty); i++) v[j++] = a + i; }
+        r = g_regs(C, t, j);
+        for (i = 0; i < j; i++) g_mov(C, t, r + i, v[i]);
+        return r;
+    }
+    case N_BIN:
+        if (g_canfuse(C, n->sub, n->a, n->ty)) { int x = gx(C, n->a->a), y = gx(C, n->a->b); return g_fused(C, n->ty, x, y, gx(C, n->b), 0, n->sub == O_SUB); }
+        a = gx(C, n->a);
+        if (n->a->op == N_VAR) { /* the right side may change the variable */
+            t = ir_type(ty_elem(n->a->ty)->kind);
+            if (n->b->op == N_CALL || n->b->op == N_ASSIGN || n->b->op == N_ASGOP || n->b->op == N_INCDEC) { r = g_regs(C, t, ty_lanes(n->a->ty)); for (i = 0; i < ty_lanes(n->a->ty); i++) g_mov(C, t, r + i, a + i); a = r; }
+        }
+        if (g_canfuse(C, n->sub, n->b, n->ty)) { int x = gx(C, n->b->a), y = gx(C, n->b->b); return g_fused(C, n->ty, x, y, a, n->sub == O_SUB, 0); }
+        b = gx(C, n->b);
+        return g_binary(C, n->sub, n->a->ty, a, n->b->ty, b);
+    case N_UN:
+        a = gx(C, n->a);
+        lanes = ty_lanes(n->ty);
+        k = ty_elem(n->ty)->kind;
+        t = ir_type(k);
+        r = g_regs(C, t, lanes);
+        for (i = 0; i < lanes; i++) g_mov(C, t, r + i, g_ext(C, t, g_op(C, n->sub, ir_optype(k), a + i, 0)));
+        return r;
+    case N_LNOT: case N_LAND: case N_LOR: {
+        int f = g_label(C);
+        r = g_regs(C, I32, 1);
+        if (n->op == N_LNOT) return g_cmp(C, O_EQ, I32, gx(C, n->a), g_int(C, I32, 0));
+        if (g_both(C, n)) { a = g_truth(C, n->a); return g_op(C, n->op == N_LAND ? O_AND : O_OR, I32, a, g_truth(C, n->b)); }
+        g_ins(C, I_ICONST, I32, r, 0, 0, 0)->u.i = 0;
+        g_branch(C, n, f, 0);
+        g_ins(C, I_ICONST, I32, r, 0, 0, 0)->u.i = 1;
+        g_place(C, f);
+        return r;
+    }
+    case N_COND: {
+        int f = g_label(C), e = g_label(C);
+        lanes = ty_lanes(n->ty);
+        k = ty_elem(n->ty)->kind;
+        t = ir_type(k);
+        if (n->c->ty->kind == VEC) {
+            int c = gx(C, n->c), ct = ir_optype(n->c->ty->base->kind), z;
+            int neg = ir_size(ir_type(n->c->ty->base->kind)) * 8 - 1;
+            a = gx(C, n->a);
+            b = gx(C, n->b);
+            r = g_regs(C, t, lanes);
+            z = g_int(C, ct, (int64_t)((uint64_t)1 << neg));
+            for (i = 0; i < lanes; i++) g_mov(C, t, r + i, g_sel(C, t, g_cmp(C, O_NE, ct, g_op(C, O_AND, ct, c + i, z), g_int(C, ct, 0)), a + i, b + i));
+            return r;
+        }
+        {
+            int cost = 8;
+            if (k != VOID && k != STRUCT && g_cheap(C, n->a, &cost) && g_cheap(C, n->b, &cost)) {
+                int c = g_truth(C, n->c);
+                a = gx(C, n->a);
+                return g_sel(C, t, c, a, gx(C, n->b));
+            }
+        }
+        r = k == VOID ? 0 : g_regs(C, t, lanes);
+        g_branch(C, n->c, f, 0);
+        a = gx(C, n->a);
+        if (r) for (i = 0; i < lanes; i++) g_mov(C, t, r + i, a + i);
+        g_jmp(C, e);
+        g_place(C, f);
+        b = gx(C, n->b);
+        if (r) for (i = 0; i < lanes; i++) g_mov(C, t, r + i, b + i);
+        g_place(C, e);
+        return r;
+    }
+    case N_ASSIGN:
+        b = gx(C, n->b);
+        l = g_lval(C, n->a);
+        g_store(C, l, n->ty, b);
+        return b;
+    case N_ASGOP: {
+        Type *ct = n->cty;
+        if (ty_same(ct, n->ty, 0) && g_canfuse(C, n->sub, n->b, ct)) {
+            int x = gx(C, n->b->a), y = gx(C, n->b->b);
+            l = g_lval(C, n->a);
+            r = g_fused(C, ct, x, y, g_load(C, l, n->ty), n->sub == O_SUB, 0);
+            g_store(C, l, n->ty, r);
+            return r;
+        }
+        b = gx(C, n->b);
+        l = g_lval(C, n->a);
+        a = g_load(C, l, n->ty);
+        if (n->ty->kind == PTR) r = g_op(C, O_ADD, U64, a, g_op(C, O_MUL, U64, b, g_int(C, I64, n->i)));
+        else {
+            if (n->ty->kind != VEC) a = g_conv(C, a, n->ty->kind, ct->kind);
+            r = g_binary(C, n->sub, ct, a, n->b->ty, b);
+            if (n->ty->kind != VEC) r = g_conv(C, r, ct->kind, n->ty->kind);
+        }
+        g_store(C, l, n->ty, r);
+        return r;
+    }
+    case N_INCDEC: { /* after the value is taken */
+        int one, v;
+        l = g_lval(C, n->a);
+        lanes = ty_lanes(n->ty);
+        k = ty_elem(n->ty)->kind;
+        t = ir_type(k);
+        a = g_load(C, l, n->ty);
+        r = g_regs(C, t, lanes);
+        for (i = 0; i < lanes; i++) g_mov(C, t, r + i, a + i);
+        v = g_regs(C, t, lanes);
+        one = t >= F32 ? g_flo(C, t, 1) : g_int(C, t, n->i);
+        for (i = 0; i < lanes; i++) g_mov(C, t, v + i, g_ext(C, t, g_op(C, n->sub, ir_optype(k), r + i, one)));
+        g_store(C, l, n->ty, v);
+        return r;
+    }
+    case N_COMMA: gx(C, n->a); return gx(C, n->b);
+    case N_PADD:
+        a = gx(C, n->a);
+        if (n->b->op == N_ICONST) return n->b->i ? g_op(C, O_ADD, U64, a, g_int(C, I64, n->b->i * n->i)) : a;
+        if (n->a->op == N_VAR && n->a->sym->reg) { r = g_regs(C, I64, 1); g_mov(C, I64, r, a); a = r; }
+        b = gx(C, n->b);
+        return g_op(C, O_ADD, U64, a, g_op(C, O_MUL, U64, b, g_int(C, I64, n->i)));
+    case N_PDIFF: a = gx(C, n->a); b = gx(C, n->b); r = g_op(C, O_SUB, I64, a, b); return n->i > 1 ? g_op(C, O_DIV, I64, r, g_int(C, I64, n->i)) : r;
+    case N_CALL: return g_call(C, n);
+    case N_BUILTIN: return g_builtin(C, n);
+    }
+    cc_error(C, n->tok, "this expression is not supported");
+    return 0;
+}
+
+/* ---- statements ---- */
+
+static void g_stmt(CC *C, Node *n) {
+    int brk = C->brk, cont = C->cont, top, l;
+    for (; n; n = n->next) switch (n->op) {
+    case S_EXPR: if (n->a->ty->kind == STRUCT) g_struct(C, n->a); else gx(C, n->a); break;
+    case S_BLOCK: g_stmt(C, n->a); break;
+    case S_DECL: g_var(C, n->sym); if (n->sym->hasinit) g_init(C, n->sym); break;
+    case S_IF:
+        l = g_label(C);
+        g_branch(C, n->a, l, 0);
+        g_stmt(C, n->b);
+        if (n->c) { int e = g_label(C); g_jmp(C, e); g_place(C, l); g_stmt(C, n->c); l = e; }
+        g_place(C, l);
+        break;
+    case S_LOOP:
+        g_stmt(C, n->d);
+        top = g_label(C);
+        C->brk = g_label(C);
+        C->cont = g_label(C);
+        if (n->a && !n->post) g_branch(C, n->a, C->brk, 0);
+        g_place(C, top);
+        g_stmt(C, n->b);
+        g_place(C, C->cont);
+        if (n->c) { if (n->c->ty->kind == STRUCT) g_struct(C, n->c); else gx(C, n->c); }
+        if (n->a) g_branch(C, n->a, top, 1); else g_jmp(C, top);
+        g_place(C, C->brk);
+        C->brk = brk; C->cont = cont;
+        break;
+    case S_SWITCH: {
+        Node *p;
+        int v = gx(C, n->a), t = ir_type(n->a->ty->kind);
+        C->brk = g_label(C);
+        for (p = n->c; p; p = p->b) { p->label = g_label(C); g_br(C, g_cmp(C, O_EQ, t, v, g_int(C, t, p->i)), p->label, 1); }
+        if (n->d) n->d->label = g_label(C);
+        g_jmp(C, n->d ? n->d->label : C->brk);
+        g_stmt(C, n->b);
+        g_place(C, C->brk);
+        C->brk = brk;
+        break;
+    }
+    case S_CASE: g_place(C, n->label); g_stmt(C, n->a); break;
+    case S_BREAK: g_jmp(C, C->brk); break;
+    case S_CONTINUE: g_jmp(C, C->cont); break;
+    case S_GOTO: g_jmp(C, n->sym->reg); break;
+    case S_LABEL: g_place(C, n->sym->reg); g_stmt(C, n->a); break;
+    case S_RETURN:
+        if (n->a) {
+            if (C->retty->kind == STRUCT) g_copy(C, lv_mem(C->retreg, 0), g_struct(C, n->a), ty_size(C, n->tok, C->retty), ty_align(C, n->tok, C->retty));
+            else {
+                int v = gx(C, n->a), i, t;
+                if (C->retty->kind != VOID) { t = ir_type(ty_elem(C->retty)->kind); for (i = 0; i < ty_lanes(C->retty); i++) g_mov(C, t, C->retreg + i, v + i); }
+            }
+        }
+        g_jmp(C, C->retlab);
+        break;
+    }
+}
+
+/* ---- kernels ---- */
+
+static void g_kernel(CC *C, Sym *fn) {
+    rh_Kernel *K;
+    Func *f = cc_alloc(C, sizeof *f);
+    Sym *p, *l;
+    int off = 0, i;
+    int64_t priv = 0;
+    GROW(C->kern, C->nkern, C->ckern);
+    K = &C->kern[C->nkern++];
+    memset(K, 0, sizeof *K);
+    GROW(C->fnv, C->nfn, C->cfn);
+    K->fn = C->nfn;
+    C->fnv[C->nfn++] = f;
+    C->f = f;
+    f->name = K->name = fn->name->s;
+    f->nreg = 0;
+    g_regs(C, I32, 1);
+    K->attrs = fn->attrs ? fn->attrs : "";
+    memcpy(K->reqd, fn->reqd, sizeof K->reqd);
+    memcpy(K->hint, fn->hint, sizeof K->hint);
+    C->localsize = C->barrier = C->printfs = 0;
+    for (p = fn->params; p; p = p->next) K->nparam++;
+    K->param = cc_alloc(C, (size_t)(K->nparam + 1) * sizeof *K->param);
+    fn->busy = 1;
+    for (i = 0, p = fn->params; p; p = p->next, i++) {
+        rh_Param *q = &K->param[i];
+        Type *ty = p->ty;
+        LV d;
+        q->name = p->name->s;
+        q->size = (int)ty_size(C, p->tok, ty);
+        off = (int)ALIGN(off, ty_align(C, p->tok, ty));
+        q->off = off;
+        off += q->size;
+        q->isrestrict = (ty->q & Q_RESTRICT) != 0;
+        if (ty->kind == PTR) {
+            Type *b = ty_plain(C, ty->base);
+            q->isptr = 1;
+            q->as = ty->base->as;
+            q->isconst = (ty->base->q & Q_CONST) != 0;
+            q->isvolatile = (ty->base->q & Q_VOLATILE) != 0;
+            q->type = ty_str(C, ty_ptr(C, b));
+        } else q->type = ty_str(C, ty_plain(C, ty));
+        g_var(C, p);
+        d = g_symlv(C, p, p->tok);
+        { /* read the argument; local pointers arrive as offsets */
+            int64_t at = q->off;
+            int mt, n, j, r;
+            if (ty->kind == STRUCT) {
+                int w = ty_align(C, p->tok, ty) >= 8 ? 8 : ty_align(C, p->tok, ty), sz = q->size;
+                static const uint8_t m[] = {0, U8, U16, 0, U32, 0, 0, 0, U64};
+                for (j = 0; j < sz; j += w) {
+                    while (j + w > sz) w /= 2;
+                    r = g_regs(C, m[w], 1);
+                    { Ins *x = g_ins(C, I_ARG, ir_class(m[w]), r, 0, 0, 0); x->mt = m[w]; x->u.i = at + j; }
+                    g_store1(C, m[w], 0, d.r, j, r, 0);
+                }
+                continue;
+            }
+            mt = ir_type(ty_elem(ty)->kind);
+            n = ty_lanes(ty);
+            r = g_regs(C, mt, n);
+            for (j = 0; j < n; j++) { Ins *x = g_ins(C, I_ARG, ir_class(mt), r + j, 0, 0, 0); x->mt = (uint8_t)mt; x->u.i = at + j * ir_size(mt); }
+            if (q->isptr && q->as == RH_LOCAL) {
+                int base = g_regs(C, U64, 1);
+                g_ins(C, I_LOCAL, I64, base, 0, 0, 0);
+                r = g_op(C, O_ADD, U64, base, r);
+            }
+            g_store(C, d, ty, r);
+        }
+    }
+    for (l = fn->labels; l; l = l->next) l->reg = g_label(C);
+    C->retty = C->base[VOID];
+    C->retlab = g_label(C);
+    C->retreg = 0;
+    g_stmt(C, fn->body);
+    g_place(C, C->retlab);
+    g_ins(C, I_RET, 0, 0, 0, 0, 0);
+    fn->busy = 0;
+    K->argsize = ALIGN(off, 8);
+    K->localsize = ALIGN(C->localsize, 16);
+    K->barrier = C->barrier;
+    K->uses_printf = C->printfs;
+    for (i = 0; i < f->nslot; i++) priv = ALIGN(priv, f->slot[i].align) + f->slot[i].size;
+    K->privsize = (int)priv;
+    K->nreg = f->nreg;
+}

@@ -1,0 +1,407 @@
+/* The built-in functions of OpenCL C: which there are, and what their
+   arguments and results are. What they do is in prelude.cl or gen.c. */
+
+enum {
+    B_NONE, B_ELEM,  /* works on every lane alone */
+    B_GEOM, B_WI, B_BARRIER, B_FENCE, B_NAN, B_ANY, B_ALL, B_VLOAD, B_VSTORE, B_VLOADH, B_VSTOREH, B_ATOMIC,
+    B_COPY, B_SCOPY, B_WAIT, B_PREFETCH, B_PRINTF, B_SHUFFLE, B_SHUFFLE2, B_CONVERT, B_AS
+};
+enum { WI_DIM, WI_GID, WI_GSIZE, WI_LID, WI_LSIZE, WI_GROUP, WI_NGROUPS, WI_OFFSET, WI_GLIN, WI_LLIN };
+enum { RND_NONE, RND_RTE, RND_RTZ, RND_RTP, RND_RTN };
+
+/* The signature of B_ELEM: which types are allowed (f floating, i integer, n
+   int or uint, g all), the result, and the parameters. T is the type that the
+   arguments share, I an int for each lane, C an integer of the size of T, P a
+   pointer to T, Q a pointer to I. As result also R: the truth, U: T but
+   unsigned, W: twice as wide as T. */
+static const struct { const char *name, *sig; int kind, i; } builtins[] = {
+#define F1(n) {n, "fTT", B_ELEM, 0}
+#define F2(n) {n, "fTTT", B_ELEM, 0}
+    F1("acos"), F1("acosh"), F1("acospi"), F1("asin"), F1("asinh"), F1("asinpi"), F1("atan"), F1("atanh"), F1("atanpi"), F1("cbrt"),
+    F1("ceil"), F1("cos"), F1("cosh"), F1("cospi"), F1("erf"), F1("erfc"), F1("exp"), F1("exp2"), F1("exp10"), F1("expm1"), F1("fabs"),
+    F1("floor"), F1("lgamma"), F1("log"), F1("log2"), F1("log10"), F1("log1p"), F1("logb"), F1("rint"), F1("round"), F1("rsqrt"),
+    F1("sin"), F1("sinh"), F1("sinpi"), F1("sqrt"), F1("tan"), F1("tanh"), F1("tanpi"), F1("tgamma"), F1("trunc"),
+    F1("degrees"), F1("radians"), F1("sign"),
+    F1("half_cos"), F1("half_exp"), F1("half_exp2"), F1("half_exp10"), F1("half_log"), F1("half_log2"), F1("half_log10"), F1("half_recip"),
+    F1("half_rsqrt"), F1("half_sin"), F1("half_sqrt"), F1("half_tan"),
+    F1("native_cos"), F1("native_exp"), F1("native_exp2"), F1("native_exp10"), F1("native_log"), F1("native_log2"), F1("native_log10"),
+    F1("native_recip"), F1("native_rsqrt"), F1("native_sin"), F1("native_sqrt"), F1("native_tan"),
+    F2("atan2"), F2("atan2pi"), F2("copysign"), F2("fdim"), F2("fmod"), F2("fmax"), F2("fmin"), F2("hypot"), F2("maxmag"), F2("minmag"),
+    F2("nextafter"), F2("pow"), F2("powr"), F2("remainder"), F2("step"), F2("half_divide"), F2("half_powr"), F2("native_divide"), F2("native_powr"),
+    {"fma", "fTTTT", B_ELEM, 0}, {"mad", "fTTTT", B_ELEM, 0}, {"mix", "fTTTT", B_ELEM, 0}, {"smoothstep", "fTTTT", B_ELEM, 0},
+    {"ldexp", "fTTI", B_ELEM, 0}, {"pown", "fTTI", B_ELEM, 0}, {"rootn", "fTTI", B_ELEM, 0}, {"ilogb", "fIT", B_ELEM, 0},
+    {"fract", "fTTP", B_ELEM, 0}, {"modf", "fTTP", B_ELEM, 0}, {"sincos", "fTTP", B_ELEM, 0},
+    {"frexp", "fTTQ", B_ELEM, 0}, {"lgamma_r", "fTTQ", B_ELEM, 0}, {"remquo", "fTTTQ", B_ELEM, 0},
+    {"min", "gTTT", B_ELEM, 0}, {"max", "gTTT", B_ELEM, 0}, {"clamp", "gTTTT", B_ELEM, 0},
+    {"abs", "iUT", B_ELEM, 0}, {"abs_diff", "iUTT", B_ELEM, 0}, {"add_sat", "iTTT", B_ELEM, 0}, {"sub_sat", "iTTT", B_ELEM, 0},
+    {"hadd", "iTTT", B_ELEM, 0}, {"rhadd", "iTTT", B_ELEM, 0}, {"clz", "iTT", B_ELEM, 0}, {"ctz", "iTT", B_ELEM, 0}, {"popcount", "iTT", B_ELEM, 0},
+    {"mad_hi", "iTTTT", B_ELEM, 0}, {"mad_sat", "iTTTT", B_ELEM, 0}, {"mul_hi", "iTTT", B_ELEM, 0}, {"rotate", "iTTT", B_ELEM, 0},
+    {"mad24", "nTTTT", B_ELEM, 0}, {"mul24", "nTTT", B_ELEM, 0}, {"upsample", "iWTV", B_ELEM, 0},
+    {"isequal", "fRTT", B_ELEM, 0}, {"isnotequal", "fRTT", B_ELEM, 0}, {"isgreater", "fRTT", B_ELEM, 0}, {"isgreaterequal", "fRTT", B_ELEM, 0},
+    {"isless", "fRTT", B_ELEM, 0}, {"islessequal", "fRTT", B_ELEM, 0}, {"islessgreater", "fRTT", B_ELEM, 0},
+    {"isordered", "fRTT", B_ELEM, 0}, {"isunordered", "fRTT", B_ELEM, 0},
+    {"isfinite", "fRT", B_ELEM, 0}, {"isinf", "fRT", B_ELEM, 0}, {"isnan", "fRT", B_ELEM, 0}, {"isnormal", "fRT", B_ELEM, 0}, {"signbit", "fRT", B_ELEM, 0},
+    {"bitselect", "gTTTT", B_ELEM, 0}, {"select", "gTTTC", B_ELEM, 0},
+    {"nan", "", B_NAN, 0}, {"any", "", B_ANY, 0}, {"all", "", B_ALL, 0},
+    {"dot", "2", B_GEOM, 0}, {"cross", "2", B_GEOM, 0}, {"distance", "2", B_GEOM, 0}, {"length", "1", B_GEOM, 0}, {"normalize", "1", B_GEOM, 0},
+    {"fast_distance", "2", B_GEOM, 0}, {"fast_length", "1", B_GEOM, 0}, {"fast_normalize", "1", B_GEOM, 0},
+    {"get_work_dim", "0", B_WI, WI_DIM}, {"get_global_id", "1", B_WI, WI_GID}, {"get_global_size", "1", B_WI, WI_GSIZE}, {"get_local_id", "1", B_WI, WI_LID},
+    {"get_local_size", "1", B_WI, WI_LSIZE}, {"get_enqueued_local_size", "1", B_WI, WI_LSIZE}, {"get_group_id", "1", B_WI, WI_GROUP}, {"get_num_groups", "1", B_WI, WI_NGROUPS},
+    {"get_global_offset", "1", B_WI, WI_OFFSET}, {"get_global_linear_id", "0", B_WI, WI_GLIN}, {"get_local_linear_id", "0", B_WI, WI_LLIN},
+    {"barrier", "", B_BARRIER, 0}, {"work_group_barrier", "", B_BARRIER, 0},
+    {"mem_fence", "", B_FENCE, 0}, {"read_mem_fence", "", B_FENCE, 0}, {"write_mem_fence", "", B_FENCE, 0},
+    {"async_work_group_copy", "", B_COPY, 0}, {"async_work_group_strided_copy", "", B_SCOPY, 0}, {"wait_group_events", "", B_WAIT, 0}, {"prefetch", "", B_PREFETCH, 0},
+    {"printf", "", B_PRINTF, 0}, {"shuffle", "", B_SHUFFLE, 0}, {"shuffle2", "", B_SHUFFLE2, 0},
+#define A(n, op, args) {"atomic_" n, args, B_ATOMIC, op}, {"atom_" n, args, B_ATOMIC, op}
+    A("add", AT_ADD, "1"), A("sub", AT_SUB, "1"), A("xchg", AT_XCHG, "1"), A("cmpxchg", AT_CAS, "2"), A("min", AT_MIN, "1"), A("max", AT_MAX, "1"),
+    A("and", AT_AND, "1"), A("or", AT_OR, "1"), A("xor", AT_XOR, "1"), A("inc", AT_ADD, "0"), A("dec", AT_SUB, "0"),
+#undef A
+#undef F1
+#undef F2
+};
+#define NBUILTINS ((int)(sizeof builtins / sizeof *builtins))
+
+static const struct { const char *name; uint8_t n, f, d; } mathfn[] = {
+#define X(id, name, n, f, d) {#name, n, f, d},
+    MATH(X)
+#undef X
+};
+
+typedef struct { int kind, len, sat, rnd, aligned; } BName; /* the parts of a name like convert_int4_sat_rte */
+
+static int bn_type(const char **ps, BName *b) { /* "int4" */
+    static const struct { const char *s; int k; } t[] = {{"uchar", UCHAR}, {"char", CHAR}, {"ushort", USHORT}, {"short", SHORT}, {"uint", UINT}, {"int", INT},
+        {"ulong", ULONG}, {"long", LONG}, {"float", FLOAT}, {"double", DOUBLE}, {"size_t", ULONG}, {"ptrdiff_t", LONG}, {"uintptr_t", ULONG}, {"intptr_t", LONG}};
+    size_t i, n;
+    for (i = 0; i < sizeof t / sizeof *t; i++) if (!strncmp(*ps, t[i].s, n = strlen(t[i].s))) {
+        b->kind = t[i].k;
+        *ps += n;
+        b->len = (int)strtol(*ps, (char **)ps, 10);
+        if (!b->len) b->len = 1;
+        return b->len == 1 || b->len == 2 || b->len == 3 || b->len == 4 || b->len == 8 || b->len == 16;
+    }
+    return 0;
+}
+
+static int bn_len(const char **ps, int one) {
+    int n = (int)strtol(*ps, (char **)ps, 10);
+    if (!n && one) return 1;
+    return n == 2 || n == 3 || n == 4 || n == 8 || n == 16 ? n : 0;
+}
+
+static int bn_rnd(const char **ps) {
+    static const char *const r[] = {"", "_rte", "_rtz", "_rtp", "_rtn"};
+    int i;
+    for (i = 1; i < 5; i++) if (!strncmp(*ps, r[i], 4)) { *ps += 4; return i; }
+    return 0;
+}
+
+static int bn_parse(const char *s, BName *b) { /* names with a type in them; returns B_.. */
+    memset(b, 0, sizeof *b);
+    if (!strncmp(s, "as_", 3)) { s += 3; return bn_type(&s, b) && !*s ? B_AS : 0; }
+    if (!strncmp(s, "convert_", 8)) {
+        s += 8;
+        if (!bn_type(&s, b)) return 0;
+        if (!strncmp(s, "_sat", 4)) { b->sat = 1; s += 4; }
+        b->rnd = bn_rnd(&s);
+        return *s ? 0 : B_CONVERT;
+    }
+    if (!strncmp(s, "vload", 5) || !strncmp(s, "vstore", 6)) {
+        int st = s[1] == 's';
+        s += 5 + st;
+        if (*s == 'a') { b->aligned = 1; s++; }
+        if (!strncmp(s, "_half", 5)) {
+            s += 5;
+            b->len = bn_len(&s, 1);
+            if (st) b->rnd = bn_rnd(&s);
+            return b->len && !*s ? st ? B_VSTOREH : B_VLOADH : 0;
+        }
+        b->len = bn_len(&s, 0);
+        return b->len && !*s && !b->aligned ? st ? B_VSTORE : B_VLOAD : 0;
+    }
+    return 0;
+}
+
+static int bi_find(CC *C, Ident *id) { /* index + 1, or minus B_.. for names with a type */
+    int i;
+    BName b;
+    (void)C;
+    if (id->builtin == 0) {
+        id->builtin = -100;
+        for (i = 0; i < NBUILTINS; i++) if (!strcmp(builtins[i].name, id->s)) { id->builtin = i + 1; break; }
+        if (id->builtin == -100 && (i = bn_parse(id->s, &b)) != 0) id->builtin = -i;
+    }
+    return id->builtin == -100 ? 0 : id->builtin;
+}
+
+static const char *const kindname[] = {"", "i8", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "", "f32", "f64"};
+
+static Sym *bi_prelude(CC *C, const char *name, int kind, int lanes) { /* its function in prelude.cl, or NULL */
+    char s[96];
+    Ident *id;
+    if (lanes) sprintf(s, "__rh_%s_%s_%d", name, kindname[kind], lanes);
+    else sprintf(s, "__rh_%s_%s", name, kindname[kind]);
+    id = cc_id(C, s);
+    return id->sym && id->sym->kind == SY_FUNC ? id->sym : NULL;
+}
+
+static int bi_native(CC *C, int m, int kind) { /* does the target have this function? */
+    if (C->o->target == RH_CPU && !C->o->soft_math) return m < M_NSIN && !(m == M_CBRT && kind == DOUBLE); /* that of glibc is not accurate enough */
+    if (C->o->weak_div && m == M_SQRT && kind == DOUBLE) return 0;
+    return (kind == FLOAT ? mathfn[m].f : mathfn[m].d) && (C->o->target == RH_GPU || m < M_NSIN);
+}
+
+/* Chooses the implementation of a math function for one lane. */
+static void bi_impl(CC *C, Node *n, const char *name, int kind) {
+    int m, pass;
+    if (C->o->target == RH_GPU) { /* faster forms that are accurate enough */
+        if (!strcmp(name, "mad") && kind >= FLOAT) name = "fma";
+        if (!strcmp(name, "rsqrt") && kind == FLOAT && !C->inprelude) name = "native_rsqrt"; /* measured: 1.51 units in the last place at worst */
+    }
+    if (!strcmp(name, "popcount")) { n->i = -1; return; }
+    if (!strcmp(name, "clz")) { n->i = -2; return; }
+    if (!strcmp(name, "mul_hi")) { n->i = -3; return; }
+    for (pass = 0; pass < 2; pass++) {
+        if (kind == FLOAT || kind == DOUBLE)
+            for (m = 0; m < M_END; m++) if (!strcmp(mathfn[m].name, name) && bi_native(C, m, kind)) { n->i = m; n->sym = NULL; return; }
+        if ((n->sym = bi_prelude(C, name, kind, 0)) != NULL) return;
+        if (!strncmp(name, "half_", 5)) name += 5;
+        else if (!strncmp(name, "native_", 7)) name += 7;
+        else break;
+    }
+    cc_error(C, n->tok, "'%s' does not exist for '%s'", n->tok->id->s, ty_str(C, C->base[kind]));
+}
+
+static Node *bi_node(CC *C, Tok *t, int kind, Type *ty, Node *args) {
+    Node *n = nd_new(C, N_BUILTIN, t, ty, args, NULL);
+    n->sub = (uint8_t)kind;
+    return n;
+}
+
+static void bi_count(CC *C, Tok *t, int n, int want) { if (n != want) cc_error(C, t, "'%s' takes %d arguments, not %d", t->id->s, want, n); }
+
+static Node *bi_list(CC *C, Node **v, int n) { /* makes a list of values */
+    Node *head = NULL;
+    while (n-- > 0) { Node *k = NEW(C, Node); *k = *v[n]; k->next = head; head = k; }
+    return head;
+}
+
+static Node *bi_elem(CC *C, Tok *t, const char *name, const char *sig, Node **v, int n) {
+    int i, kind = 0, same = 1, vec = 0, lanes = 1;
+    Type *T;
+    Node *r;
+    bi_count(C, t, n, (int)strlen(sig + 2));
+    for (i = 0; i < n; i++) {
+        int c = sig[i + 2];
+        if (c != 'P' && c != 'Q') v[i] = nd_rval(C, v[i]);
+        else { v[i] = nd_rval(C, v[i]); if (v[i]->ty->kind != PTR) cc_error(C, v[i]->tok, "'%s' needs a pointer here", name); continue; }
+        if (v[i]->ty->kind != VEC && !ty_isarith(v[i]->ty)) cc_error(C, v[i]->tok, "'%s' cannot take '%s'", name, ty_str(C, v[i]->ty));
+        if (v[i]->ty->kind == VEC) {
+            if (vec && ty_lanes(v[i]->ty) != lanes) cc_error(C, t, "the arguments of '%s' have different sizes", name);
+            lanes = ty_lanes(v[i]->ty);
+            if (c == 'T' && !vec) kind = v[i]->ty->base->kind;
+            if (c == 'T') vec = 1;
+        } else if (c == 'T' && !vec) {
+            if (kind && kind != v[i]->ty->kind) same = 0;
+            if (v[i]->ty->kind > kind) kind = v[i]->ty->kind;
+        }
+    }
+    if (!vec && !same && kind < INT) kind = INT;
+    if (sig[0] == 'f' && !vec && kind < FLOAT) kind = FLOAT;
+    if (sig[0] == 'n' && kind < INT && !vec) kind = INT;
+    if (kind == BOOL) kind = INT;
+    if ((sig[0] == 'f' && kind < FLOAT) || (sig[0] == 'i' && kind >= FLOAT) || (sig[0] == 'n' && kind != INT && kind != UINT)) cc_error(C, t, "'%s' cannot take '%s'", name, ty_str(C, C->base[kind]));
+    T = lanes > 1 ? ty_vec(C, kind, lanes) : C->base[kind];
+    r = bi_node(C, t, B_ELEM, T, NULL);
+    for (i = 0; i < n; i++) {
+        Type *want = T;
+        switch (sig[i + 2]) {
+        case 'I': want = ty_like(C, T, INT); break;
+        case 'V': want = ty_like(C, T, ty_intof(kind, 1)); break;
+        case 'C': {
+            int k = ty_elem(v[i]->ty)->kind;
+            if (lanes == 1) { want = v[i]->ty; if (!ty_isint(want)) cc_error(C, v[i]->tok, "'select' needs an integer here"); v[i] = nd_cond(C, v[i]->tok, v[i]); want = v[i]->ty; break; }
+            if (!ty_isint(C->base[k]) || ty_bits(C->base[k]) != ty_bits(C->base[kind]) || v[i]->ty->kind != VEC) cc_error(C, v[i]->tok, "'select' cannot take '%s' here", ty_str(C, v[i]->ty));
+            want = ty_vec(C, ty_intof(kind, 0), lanes);
+            v[i] = nd_new(C, N_BITS, v[i]->tok, want, v[i], NULL);
+            break;
+        }
+        case 'P': case 'Q': {
+            Type *p = sig[i + 2] == 'P' ? T : ty_like(C, T, INT);
+            if (!ty_same(v[i]->ty->base, p, 0)) cc_error(C, v[i]->tok, "'%s' needs a pointer to '%s', not '%s'", name, ty_str(C, p), ty_str(C, v[i]->ty));
+            if (v[i]->ty->base->as == RH_CONSTANT || v[i]->ty->base->q & Q_CONST) cc_error(C, v[i]->tok, "'%s' cannot write to constant memory", name);
+            continue;
+        }
+        }
+        v[i] = nd_conv(C, v[i]->tok, v[i], want, "argument");
+    }
+    r->a = bi_list(C, v, n);
+    r->label = kind; /* that of T */
+    switch (sig[1]) {
+    case 'I': r->ty = ty_like(C, T, INT); break;
+    case 'R': r->ty = lanes > 1 ? ty_vec(C, ty_intof(kind, 0), lanes) : C->base[INT]; r->post = lanes > 1; break;
+    case 'U': r->ty = ty_like(C, T, ty_intof(kind, 1)); break;
+    case 'W':
+        if (kind >= LONG) cc_error(C, t, "'%s' cannot take '%s'", name, ty_str(C, T));
+        r->ty = ty_like(C, T, kind + 2);
+        break;
+    }
+    if (!strcmp(name, "select") && lanes == 1) { /* like ?:, where a vector would look at the sign */
+        Node *q = nd_new(C, N_COND, t, T, v[1], v[0]);
+        q->c = v[2];
+        return q;
+    }
+    bi_impl(C, r, name, kind);
+    return r;
+}
+
+static Type *bi_pointee(CC *C, Tok *t, Node *p, int write) { /* checks a pointer argument */
+    if (p->ty->kind != PTR) cc_error(C, t, "'%s' needs a pointer, not '%s'", t->id->s, ty_str(C, p->ty));
+    if (write && (p->ty->base->q & Q_CONST || p->ty->base->as == RH_CONSTANT)) cc_error(C, t, "'%s' cannot write to constant memory", t->id->s);
+    return p->ty->base;
+}
+
+static int bi_string(CC *C, Node *n) { /* the index of a string literal among the strings of the module */
+    int g;
+    while (n->op == N_DECAY || n->op == N_CAST) n = n->a;
+    if (n->op == N_STR) g = (int)n->i;
+    else if (n->op == N_VAR && n->sym->global && n->ty->kind == ARRAY && n->ty->base->kind == CHAR) g = n->sym->global - 1;
+    else return -1;
+    GROW(C->str, C->nstr, C->cstr);
+    C->str[C->nstr].s = C->glob[g].data;
+    C->str[C->nstr].len = (int)strlen(C->glob[g].data);
+    return C->nstr++;
+}
+
+static Node *bi_call(CC *C, Tok *t, Node *args, int nargs) {
+    int i, idx = bi_find(C, t->id), kind;
+    Node *v[64], *n, *a;
+    Type *ty;
+    BName b;
+    const char *sig = "";
+    if (nargs > 64) cc_error(C, t, "too many arguments");
+    for (i = 0, a = args; a; a = a->next) v[i++] = a;
+    if (idx > 0) { kind = builtins[idx - 1].kind; sig = builtins[idx - 1].sig; } else kind = bn_parse(t->id->s, &b);
+    if (kind == B_ELEM) return bi_elem(C, t, t->id->s, sig, v, nargs);
+    for (i = 0; i < nargs; i++) v[i] = nd_rval(C, v[i]);
+    switch (kind) {
+    case B_AS:
+        bi_count(C, t, nargs, 1);
+        ty = b.len > 1 ? ty_vec(C, b.kind, b.len) : C->base[b.kind];
+        if (v[0]->ty->kind != VEC && !ty_isarith(v[0]->ty)) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[0]->ty));
+        if (ty_size(C, t, ty) != ty_size(C, t, v[0]->ty)) cc_error(C, t, "'%s' and '%s' differ in size", ty_str(C, v[0]->ty), ty_str(C, ty));
+        return nd_new(C, N_BITS, t, ty, v[0], NULL);
+    case B_CONVERT:
+        bi_count(C, t, nargs, 1);
+        ty = b.len > 1 ? ty_vec(C, b.kind, b.len) : C->base[b.kind];
+        if ((v[0]->ty->kind != VEC && !ty_isarith(v[0]->ty)) || ty_lanes(v[0]->ty) != b.len) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[0]->ty));
+        if (b.sat && b.kind >= FLOAT) cc_error(C, t, "only a conversion to an integer can saturate");
+        n = nd_new(C, N_CONVERT, t, ty, v[0], NULL);
+        n->sat = (uint8_t)b.sat;
+        n->rnd = (uint8_t)b.rnd;
+        return n;
+    case B_NAN:
+        bi_count(C, t, nargs, 1);
+        kind = ty_elem(v[0]->ty)->kind;
+        if (!ty_isint(ty_elem(v[0]->ty)) || (kind != UINT && kind != ULONG && kind != INT && kind != LONG)) cc_error(C, t, "'nan' cannot take '%s'", ty_str(C, v[0]->ty));
+        a = nd_bin(C, t, O_OR, v[0], nd_int(C, t, C->base[ty_intof(kind, 1)], kind >= LONG ? (int64_t)0x7ff8000000000000 : 0x7fc00000));
+        return nd_new(C, N_BITS, t, ty_like(C, a->ty, kind >= LONG ? DOUBLE : FLOAT), a, NULL);
+    case B_ANY: case B_ALL:
+        bi_count(C, t, nargs, 1);
+        if (!ty_isint(ty_elem(v[0]->ty))) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[0]->ty));
+        break;
+    case B_GEOM: {
+        Sym *s;
+        int lanes = 1;
+        bi_count(C, t, nargs, sig[0] - '0');
+        ty = v[0]->ty;
+        if (nargs == 2 && v[1]->ty->kind == VEC) ty = v[1]->ty;
+        if (ty->kind != VEC && !ty_isflo(ty)) ty = C->base[FLOAT];
+        for (i = 0; i < nargs; i++) v[i] = nd_conv(C, t, v[i], ty, "argument");
+        lanes = ty_lanes(ty);
+        s = ty_isflo(ty_elem(ty)) ? bi_prelude(C, t->id->s, ty_elem(ty)->kind, lanes) : NULL;
+        if (!s) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, ty));
+        return px_call(C, t, s, bi_list(C, v, nargs), nargs);
+    }
+    case B_WI:
+        bi_count(C, t, nargs, sig[0] - '0');
+        if (nargs) v[0] = nd_conv(C, t, v[0], C->base[UINT], "argument");
+        n = bi_node(C, t, B_WI, builtins[idx - 1].i == WI_DIM ? C->base[UINT] : C->t_size, bi_list(C, v, nargs));
+        n->i = builtins[idx - 1].i;
+        return n;
+    case B_BARRIER: case B_FENCE:
+        if (nargs != 2 || kind == B_FENCE) bi_count(C, t, nargs, 1);
+        v[0] = nd_conv(C, t, v[0], C->base[UINT], "argument");
+        return bi_node(C, t, kind, C->base[VOID], bi_list(C, v, 1));
+    case B_VLOAD: case B_VLOADH:
+        bi_count(C, t, nargs, 2);
+        v[0] = nd_conv(C, t, v[0], C->t_size, "argument");
+        ty = bi_pointee(C, t, v[1], 0);
+        if (kind == B_VLOADH ? ty->kind != HALF : !ty_isarith(ty)) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[1]->ty));
+        i = kind == B_VLOADH ? FLOAT : ty->kind;
+        n = bi_node(C, t, kind, b.len > 1 ? ty_vec(C, i, b.len) : C->base[i], bi_list(C, v, 2));
+        n->label = b.aligned && b.len == 3 ? 4 : b.len; /* distance between vectors */
+        if (kind == B_VLOADH) n->sym = bi_prelude(C, "h2f", FLOAT, 0);
+        return n;
+    case B_VSTORE: case B_VSTOREH:
+        bi_count(C, t, nargs, 3);
+        v[1] = nd_conv(C, t, v[1], C->t_size, "argument");
+        ty = bi_pointee(C, t, v[2], 1);
+        if (kind == B_VSTOREH) {
+            i = ty_elem(v[0]->ty)->kind;
+            if (ty->kind != HALF || i < FLOAT) cc_error(C, t, "'%s' cannot store '%s' to '%s'", t->id->s, ty_str(C, v[0]->ty), ty_str(C, v[2]->ty));
+        } else { i = ty->kind; if (!ty_isarith(ty)) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[2]->ty)); }
+        v[0] = nd_conv(C, t, v[0], b.len > 1 ? ty_vec(C, i, b.len) : C->base[i], "argument");
+        n = bi_node(C, t, kind, C->base[VOID], bi_list(C, v, 3));
+        n->label = b.aligned && b.len == 3 ? 4 : b.len;
+        n->i = b.rnd ? b.rnd : RND_RTE;
+        if (kind == B_VSTOREH) n->sym = bi_prelude(C, "f2h", i, 0);
+        return n;
+    case B_ATOMIC: {
+        int k, op = builtins[idx - 1].i;
+        bi_count(C, t, nargs, 1 + sig[0] - '0');
+        ty = bi_pointee(C, t, v[0], 1);
+        k = ty->kind;
+        if (!(k == INT || k == UINT || k == LONG || k == ULONG || (k == FLOAT && op == AT_XCHG)) || ty->as == RH_PRIVATE) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[0]->ty));
+        for (i = 1; i < nargs; i++) v[i] = nd_conv(C, t, v[i], ty_plain(C, ty), "argument");
+        if (nargs == 1) v[nargs++] = nd_int(C, t, ty_plain(C, ty), 1);
+        n = bi_node(C, t, kind, ty_plain(C, ty), bi_list(C, v, nargs));
+        n->i = op;
+        return n;
+    }
+    case B_COPY: case B_SCOPY:
+        bi_count(C, t, nargs, kind == B_COPY ? 4 : 5);
+        ty = bi_pointee(C, t, v[0], 1);
+        if (!ty_same(ty, bi_pointee(C, t, v[1], 0), 0)) cc_error(C, t, "'%s' copies between different types", t->id->s);
+        if (ty->as == v[1]->ty->base->as || ty->as == RH_PRIVATE || v[1]->ty->base->as == RH_PRIVATE) cc_error(C, t, "'%s' copies between local and global memory", t->id->s);
+        for (i = 2; i < nargs; i++) v[i] = nd_conv(C, t, v[i], C->t_size, "argument");
+        n = bi_node(C, t, kind, C->t_size, bi_list(C, v, nargs));
+        n->i = ty_size(C, t, ty);
+        n->label = ty_align(C, t, ty);
+        return n;
+    case B_WAIT: bi_count(C, t, nargs, 2); return bi_node(C, t, kind, C->base[VOID], bi_list(C, v, 2));
+    case B_PREFETCH: bi_count(C, t, nargs, 2); return bi_node(C, t, kind, C->base[VOID], bi_list(C, v, 2));
+    case B_SHUFFLE: case B_SHUFFLE2: {
+        Type *m = v[nargs ? nargs - 1 : 0] ? v[nargs - 1]->ty : NULL;
+        bi_count(C, t, nargs, kind == B_SHUFFLE ? 2 : 3);
+        ty = v[0]->ty;
+        if (ty->kind != VEC || m->kind != VEC || !ty_isint(m->base) || ty_bits(m->base) != ty_bits(ty->base) || (nargs == 3 && !ty_same(ty, v[1]->ty, 0))) cc_error(C, t, "invalid arguments for '%s'", t->id->s);
+        return bi_node(C, t, kind, ty_vec(C, ty->base->kind, (int)m->len), bi_list(C, v, nargs));
+    }
+    case B_PRINTF:
+        if (!nargs || (i = bi_string(C, v[0])) < 0) cc_error(C, t, "the format must be a string literal");
+        n = bi_node(C, t, kind, C->base[INT], NULL);
+        n->i = i;
+        for (i = 1; i < nargs; i++) {
+            Type *y = v[i]->ty;
+            int s;
+            if ((s = y->kind == PTR ? bi_string(C, v[i]) : -1) >= 0) v[i] = nd_int(C, t, C->base[LONG], s);
+            else if (ty_isint(y)) v[i] = nd_cast(C, t, nd_promote(C, v[i]), C->base[ty_isuns(nd_promote(C, v[i])->ty->kind) ? ULONG : LONG]);
+            else if (ty_isflo(y)) v[i] = nd_cast(C, t, v[i], C->base[DOUBLE]);
+            else if (y->kind != PTR && y->kind != VEC) cc_error(C, t, "'printf' cannot take '%s'", ty_str(C, y));
+        }
+        n->a = bi_list(C, v + 1, nargs - 1);
+        return n;
+    }
+    return bi_node(C, t, kind, C->base[INT], bi_list(C, v, nargs));
+}

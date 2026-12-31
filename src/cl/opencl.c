@@ -1,0 +1,12 @@
+/* libOpenCL: all of its parts, as one translation unit. */
+#include "cl_impl.h"
+#include "platform.c"
+#include "mem.c"
+#include "program.c"
+#include "kernel.c"
+#include "printf.c"
+#include "queue.c"
+#include "cpu.c"
+#include "cuda.c"
+#include "vulkan.c"
+#include "other.c"

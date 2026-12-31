@@ -1,0 +1,271 @@
+/* Declarations shared by the parts of the compiler. They are all included by
+   cc.c, so that everything but the interface in rhcc.h is static. */
+#include "rhcc.h"
+#include <math.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct Ident Ident;
+typedef struct Type Type;
+typedef struct Sym Sym;
+typedef struct Node Node;
+typedef struct Tok Tok;
+typedef struct Macro Macro;
+typedef struct CC CC;
+
+typedef struct { char *p; size_t n, cap; } Buf;
+
+/* ---- tokens ---- */
+
+enum {
+    /* single characters stand for themselves */
+    T_SHL = 128, T_SHR, T_LE, T_GE, T_EQ, T_NE, T_LAND, T_LOR, T_INC, T_DEC, T_ARROW, T_ELLIPSIS, T_PASTE,
+    T_ADDA, T_SUBA, T_MULA, T_DIVA, T_MODA, T_SHLA, T_SHRA, T_ANDA, T_ORA, T_XORA,
+    T_ID, T_NUM, T_STR, T_CHR, T_EOF
+};
+
+typedef struct File { struct File *next; const char *name, *buf; int once; } File;
+typedef struct Hide { struct Hide *next; Ident *id; } Hide;
+
+struct Tok {
+    Tok *next;
+    const char *s;     /* spelling */
+    Ident *id;
+    File *file;
+    const char *at;    /* where in the file, for messages */
+    Hide *hide;
+    int len, line;     /* line: as changed by #line */
+    uint8_t k, bol, sp;
+};
+
+struct Macro {
+    Ident **param; int nparam; /* -1: object-like */
+    int variadic, special;
+    Tok *body;
+};
+
+/* ---- keywords ---- */
+
+#define KEYWORDS(X) \
+    X(void) X(bool) X(char) X(short) X(int) X(long) X(float) X(double) X(half) X(signed) X(unsigned) \
+    X(uchar) X(ushort) X(uint) X(ulong) \
+    X(struct) X(union) X(enum) X(typedef) X(extern) X(static) X(auto) X(register) X(inline) \
+    X(const) X(volatile) X(restrict) X(global) X(local) X(constant) X(private) X(kernel) \
+    X(read_only) X(write_only) X(read_write) X(attribute) \
+    X(if) X(else) X(while) X(do) X(for) X(switch) X(case) X(default) X(break) X(continue) X(goto) X(return) \
+    X(sizeof) X(alignof) X(vec_step) X(vector) /* vector: uchar4 and so on */
+#define X(k) K_##k,
+enum { K_NONE, KEYWORDS(X) K_END };
+#undef X
+
+struct Ident {
+    Ident *next;
+    unsigned hash;
+    int len, kw;
+    uint8_t vkind, vlen; /* K_vector */
+    Macro *mac;
+    Sym *sym;            /* variable, function, typedef or enumerator */
+    Type *tag;
+    Sym *label;
+    int builtin;         /* index into builtins + 1 */
+    char s[1];
+};
+
+/* ---- types ---- */
+
+enum { VOID, BOOL, CHAR, UCHAR, SHORT, USHORT, INT, UINT, LONG, ULONG, HALF, FLOAT, DOUBLE,
+       PTR, ARRAY, FUNC, STRUCT, VEC };
+enum { Q_CONST = 1, Q_VOLATILE = 2, Q_RESTRICT = 4 };
+
+typedef struct Field { struct Field *next; Ident *name; Type *ty; int64_t off; Tok *tok; } Field;
+typedef struct { Field *fields; int64_t size; int align, complete, isunion, packed; Ident *tag; } Rec;
+
+struct Type {
+    uint8_t kind, q, as;
+    int align;      /* set by an attribute, or 0 */
+    int64_t len;    /* arrays: -1 if not known yet; vectors: lanes */
+    Type *base;     /* element, pointee, or result */
+    Rec *rec;
+    Field *params;  /* functions */
+    int variadic;
+};
+
+/* ---- syntax trees ---- */
+
+enum { /* also IR operations */
+    O_ADD, O_SUB, O_MUL, O_DIV, O_REM, O_AND, O_OR, O_XOR, O_SHL, O_SHR,
+    O_EQ, O_NE, O_LT, O_LE, O_GT, O_GE, O_NEG, O_NOT
+};
+#define ISCMP(o) ((o) >= O_EQ && (o) <= O_GE)
+
+enum {
+    N_ICONST = 32, N_FCONST, N_STR, N_VAR, N_DEREF, N_MEMBER, N_SWZ, N_ADDR, N_CAST, N_SPLAT, N_BIN, N_UN, N_LNOT,
+    N_LAND, N_LOR, N_COND, N_ASSIGN, N_ASGOP, N_INCDEC, N_COMMA, N_CALL, N_BUILTIN, N_VECLIT, N_COMPLIT,
+    N_PADD, N_PDIFF, N_DECAY, N_BITS, N_CONVERT, N_ZERO,
+    S_EXPR, S_IF, S_LOOP, S_SWITCH, S_CASE, S_BREAK, S_CONTINUE, S_GOTO, S_LABEL, S_RETURN, S_BLOCK, S_DECL
+};
+
+struct Node {
+    uint8_t op, sub;      /* sub: O_.. */
+    uint8_t post, sat, rnd;
+    uint8_t swz[16];
+    Tok *tok;
+    Type *ty;
+    Type *cty;            /* N_ASGOP: the type of the calculation */
+    Node *a, *b, *c, *d;
+    Node *next;           /* in lists of arguments and statements */
+    Sym *sym;
+    int64_t i;
+    double f;
+    int label;            /* S_CASE, during code generation */
+};
+
+/* Initial values, flattened: one scalar, vector or structure at an offset. */
+typedef struct Init { struct Init *next; int64_t off; Type *ty; Node *n; } Init;
+
+typedef struct { int64_t off; int global; int64_t add; } Reloc;
+typedef struct { int64_t size; int align, isstr; char *data; Reloc *rel; int nrel, crel, used, out; int64_t at; } Global;
+
+enum { SY_VAR, SY_FUNC, SY_TYPEDEF, SY_ENUM, SY_LABEL };
+struct Sym {
+    uint8_t kind, isglobal, isstatic, isextern, isparam, addrtaken, iskernel, busy, prelude;
+    Ident *name;
+    Type *ty;
+    Tok *tok;
+    Sym *next;
+    int64_t val;
+    /* variables */
+    Init *init;
+    int hasinit;
+    int global;          /* index + 1 */
+    int reg, slot;       /* while generating code */
+    /* functions */
+    Sym *params;
+    Node *body;
+    Sym *labels;
+    int reqd[3], hint[3];
+    const char *attrs;
+};
+
+/* ---- IR: a list of instructions per kernel, over typed registers ---- */
+
+/* Registers are I32, I64, F32 or F64. Smaller integers are kept extended to 32
+   bits by their own signedness. The unsigned types only choose the operation. */
+enum { TNONE, I8, U8, I16, U16, I32, U32, I64, U64, F32, F64 };
+
+enum { /* after O_NOT; d is the result, a b c the operands */
+    I_LABEL = 32, I_JMP, I_BR, I_BRZ, I_RET,   /* imm: the label */
+    I_MOV, I_ICONST, I_FCONST,
+    I_SLOT, I_LOCAL, I_GLOBAL,                 /* addresses: slot, offset in local memory, global variable */
+    I_ARG,                                     /* loads mt from the argument block at imm */
+    I_CTX,                                     /* imm: CX_.. */
+    I_SEL,                                     /* a ? b : c */
+    I_EXT,                                     /* to the small type mt */
+    I_CVT,                                     /* from mt to ty */
+    I_BITS,
+    I_LOAD, I_STORE,                           /* memory type mt, address a + imm, value b */
+    I_ATOM,                                    /* sub: AT_..; address a, operands b, c */
+    I_BARRIER, I_FENCE,                        /* imm: flags */
+    I_MATH,                                    /* sub: M_.. */
+    I_MULHI, I_CLZ, I_POPC
+};
+enum { CX_LID, CX_GROUP = 3, CX_LSIZE = 6, CX_NGROUPS = 9, CX_OFFSET = 12, CX_DIM = 15, CX_PRINTF };
+enum { AT_ADD, AT_SUB, AT_XCHG, AT_CAS, AT_MIN, AT_MAX, AT_AND, AT_OR, AT_XOR };
+
+typedef struct {
+    uint8_t op, ty, mt, as, sub, vol;
+    int d, a, b, c;
+    union { int64_t i; double f; } u;
+} Ins;
+
+typedef struct { int64_t size; int align; } Slot;
+typedef struct {
+    const char *name;
+    Ins *ins; int nins, cins;
+    uint8_t *reg; int nreg, creg;   /* types; register 0 is not used */
+    Slot *slot; int nslot, cslot;
+    int nlabel;
+} Func;
+
+/* The math functions that a target may have: name, number of operands, and
+   whether GPUs have it for float and for double. */
+#define MATH(X) \
+    X(SQRT, sqrt, 1, 1, 1) X(FABS, fabs, 1, 1, 1) X(FLOOR, floor, 1, 1, 1) X(CEIL, ceil, 1, 1, 1) \
+    X(TRUNC, trunc, 1, 1, 1) X(RINT, rint, 1, 1, 1) X(FMA, fma, 3, 1, 1) X(FMIN, fmin, 2, 1, 1) \
+    X(FMAX, fmax, 2, 1, 1) X(COPYSIGN, copysign, 2, 1, 1) \
+    X(ROUND, round, 1, 0, 0) X(FMOD, fmod, 2, 0, 0) X(REMAINDER, remainder, 2, 0, 0) \
+    X(ACOS, acos, 1, 0, 0) X(ACOSH, acosh, 1, 0, 0) X(ASIN, asin, 1, 0, 0) X(ASINH, asinh, 1, 0, 0) \
+    X(ATAN, atan, 1, 0, 0) X(ATAN2, atan2, 2, 0, 0) X(ATANH, atanh, 1, 0, 0) X(CBRT, cbrt, 1, 0, 0) \
+    X(COS, cos, 1, 0, 0) X(COSH, cosh, 1, 0, 0) X(ERF, erf, 1, 0, 0) X(ERFC, erfc, 1, 0, 0) \
+    X(EXP, exp, 1, 0, 0) X(EXP2, exp2, 1, 0, 0) X(EXP10, exp10, 1, 0, 0) X(EXPM1, expm1, 1, 0, 0) \
+    X(HYPOT, hypot, 2, 0, 0) X(LGAMMA, lgamma, 1, 0, 0) X(LOG, log, 1, 0, 0) X(LOG2, log2, 1, 0, 0) \
+    X(LOG10, log10, 1, 0, 0) X(LOG1P, log1p, 1, 0, 0) X(NEXTAFTER, nextafter, 2, 0, 0) \
+    X(POW, pow, 2, 0, 0) X(SIN, sin, 1, 0, 0) X(SINH, sinh, 1, 0, 0) X(TAN, tan, 1, 0, 0) \
+    X(TANH, tanh, 1, 0, 0) X(TGAMMA, tgamma, 1, 0, 0) \
+    X(NSIN, native_sin, 1, 1, 0) X(NCOS, native_cos, 1, 1, 0) X(NEXP2, native_exp2, 1, 1, 0) \
+    X(NLOG2, native_log2, 1, 1, 0) X(NRSQRT, native_rsqrt, 1, 1, 0) X(NRECIP, native_recip, 1, 1, 0) \
+    X(NDIV, native_divide, 2, 1, 1)
+#define X(id, name, n, f, d) M_##id,
+enum { MATH(X) M_END };
+#undef X
+
+/* ---- the compiler ---- */
+
+typedef struct Chunk { struct Chunk *next; } Chunk;
+typedef struct Bind { int kind; Ident *id; void *old; } Bind; /* kind 0 symbol, 1 tag */
+
+struct CC {
+    const rh_Options *o;
+    jmp_buf err;
+    Buf log;
+    Chunk *chunks; char *ap, *aend;
+    Ident *tab[1024];
+    char *opts;                         /* own copy of the options */
+    const char **ipath; int nipath, cipath;
+    int fp32const, nowarn, werror, kernel_arg_info, std;
+
+    /* preprocessor */
+    File *files, *file;
+    const char *lp;                     /* while reading a file */
+    int line, lineadd;
+    const char *linename;
+    int counter;
+    Tok *in;                            /* tokens still to be expanded */
+    int *ifs; int nifs, cifs;           /* states of open #if groups */
+    struct Inc { File *f; int nifs; } inc[64]; int ninc;
+    int inprelude;
+    int nofuse, nocontract;  /* no x * y + z in one step: in our own functions; in the program */
+    void *sattr;                        /* where pd_specs leaves attributes */
+
+    /* parser */
+    Tok *t;
+    Type *base[DOUBLE + 1], *t_size, *t_str;
+    Bind *bind; int nbind, cbind, level;
+    Sym *fn;                            /* the function being parsed */
+    Sym *funcs, **funcend;
+    int inloop, inswitch;
+    Node *sw; Type *swty;
+    Global *glob; int nglob, cglob;
+    rh_Str *str; int nstr, cstr;
+    Sym *externs;                       /* functions of all sources, for linking */
+
+    /* code generation */
+    Func *f;
+    rh_Kernel *k;
+    int brk, cont, retlab, retreg;
+    Type *retty;
+    int localsize, barrier, printfs;
+
+    Func **fnv; int nfn, cfn;
+    rh_Kernel *kern; int nkern, ckern;
+};
+
+static void *cc_alloc(CC *C, size_t n);
+static _Noreturn void cc_error(CC *C, Tok *t, const char *fmt, ...);
+static void cc_warn(CC *C, Tok *t, const char *fmt, ...);
+#define NEW(C, T) ((T *)cc_alloc((C), sizeof(T)))
+#define GROW(p, n, cap) ((n) < (cap) ? (void)0 : (void)((p) = cc_grow((p), &(cap), sizeof *(p))))
+#define ALIGN(x, a) (((x) + (a) - 1) / (a) * (a))
