@@ -29,7 +29,15 @@ test *args: build
 test-san *args: build-san
     @ctest --test-dir build/san -j8 --output-on-failure {{args}}
 
-test-all: test test-san
+# build rhea with rhea into build/self, and test that
+build-self: build
+    @[ -f build/self/build.ninja ] || cmake -S . -B build/self -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER={{justfile_directory()}}/build/rcc/rhea
+    @cmake --build build/self --clean-first
+
+test-self *args: build-self
+    @ctest --test-dir build/self -j8 --output-on-failure {{args}}
+
+test-all: test test-san test-self
 
 # run a program against rhea's libOpenCL, e.g. `just with clinfo`
 with *cmd: build

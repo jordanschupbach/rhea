@@ -27,12 +27,15 @@ static union { int i; float f; } uni = {.f = 1.0f};
 static uintptr_t address = (uintptr_t)&common;
 
 static int count(void) { static int n = 10; static int m; m += 2; return ++n + m; }
-static void *thread(void *p) { local += 5; visible = 9; *(int *)p = local + visible; return &local; }
+static _Thread_local const char *word = "abc"; /* a variable of each thread that begins with an address */
+static _Thread_local const char **toword = NULL;
+static void *thread(void *p) { toword = &word; if (strcmp(*toword, "abc")) return NULL; word = "changed"; local += 5; visible = 9; *(int *)p = local + visible; return &local; }
 
 int main(void) {
     pthread_t t;
     int r = 0;
     void *where;
+    SAME(word, "abc");
     CHECK(*third == 3 && end[-1] == 5 && end - third == 3 && len == 3);
     SAME(words[2], "three");
     text[0] = 'C'; SAME(text, "Changeable");

@@ -31,6 +31,7 @@ static void t_info(void) {
     OK(clGetDeviceInfo(D, CL_DEVICE_LOCAL_MEM_SIZE, sizeof l, &l, NULL)); CHECK(l >= 32768);
     OK(clGetDeviceInfo(D, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof l, &l, NULL)); CHECK(l >= 1u << 30);
     OK(clGetDeviceInfo(D, CL_DEVICE_EXTENSIONS, sizeof s, s, NULL)); CHECK(strstr(s, "cl_khr_fp64") != NULL);
+    { cl_bool no = 1, yes = 0; OK(clGetDeviceInfo(D, CL_DEVICE_NON_UNIFORM_WORK_GROUP_SUPPORT, sizeof no, &no, NULL)); OK(clGetDeviceInfo(D, CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT, sizeof yes, &yes, NULL)); CHECK(!no && yes); }
     IS(clGetDeviceInfo(NULL, CL_DEVICE_NAME, sizeof s, s, NULL), CL_INVALID_DEVICE);
     IS(clRetainContext(NULL), CL_INVALID_CONTEXT);
     OK(clRetainContext(C)); OK(clGetContextInfo(C, CL_CONTEXT_REFERENCE_COUNT, sizeof u, &u, NULL)); CHECK(u >= 2); OK(clReleaseContext(C));

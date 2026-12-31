@@ -7,10 +7,11 @@
 #include <string.h>
 
 static const char usage[] =
-    "usage: rhea [options] file.cl\n"
+    "usage: rhea [options] file.cl or file.spv\n"
     "       rhea [options of cc] file.c ... file.o ... [-c | -shared] -o output   (C for x86-64 Linux)\n"
     "  -E          preprocess only\n"
     "  -emit-c     write the kernels as C, as the CPU device compiles them (default)\n"
+    "  -emit-cl    write a SPIR-V file as OpenCL C\n"
     "  -emit-ptx   write the kernels as PTX, for NVIDIA GPUs\n"
     "  -emit-x64   write the machine code of the kernels for the CPU; -lanes=1 or 16 (AVX-512), 8 (AVX2)\n"
     "  -emit-spirv write a kernel as SPIR-V, for Vulkan (the first one, or that of -kernel NAME)\n"
@@ -19,13 +20,14 @@ static const char usage[] =
     "  -o FILE     the output (default: standard output)\n"
     "  other options are those of clBuildProgram, such as -D and -I\n";
 
-static char *readfile(const char *path) {
+static char *readfile(const char *path, size_t *size) {
     FILE *f = strcmp(path, "-") ? fopen(path, "rb") : stdin;
     size_t n = 0, cap = 65536, k;
     char *p = malloc(cap);
     if (!f || !p) { free(p); return NULL; }
     while ((k = fread(p + n, 1, cap - n - 1, f)) > 0) if ((n += k) == cap - 1 && !(p = realloc(p, cap *= 2))) return NULL;
     p[n] = 0;
+    *size = n;
     if (f != stdin) fclose(f);
     return p;
 }
@@ -36,7 +38,7 @@ int main(int argc, char **argv) {
     int i, mode = 'c', sm = 70, lanes = 16, status = 1;
     rh_Options o;
     rh_Spirv spv;
-    size_t n = 0;
+    size_t n = 0, size;
     FILE *f;
     if (host_wanted(argc, argv)) return host_main(argc, argv);
     memset(&o, 0, sizeof o);
@@ -46,6 +48,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--version")) { puts("rhea 0.1.0"); return 0; }
         if (!strcmp(a, "-E")) mode = 'E';
         else if (!strcmp(a, "-emit-c")) mode = 'c';
+        else if (!strcmp(a, "-emit-cl")) mode = 'l';
         else if (!strcmp(a, "-emit-ptx")) mode = 'p';
         else if (!strcmp(a, "-emit-x64")) { mode = 'x'; o.simd = o.soft_math = 1; }
         else if (!strncmp(a, "-lanes=", 7)) lanes = atoi(a + 7);
@@ -62,11 +65,18 @@ int main(int argc, char **argv) {
         else in = a;
     }
     if (!in) { fputs(usage, stderr); return 1; }
-    if (!(text = readfile(in))) { fprintf(stderr, "rhea: cannot read '%s'\n", in); return 1; }
+    if (!(text = readfile(in, &size))) { fprintf(stderr, "rhea: cannot read '%s'\n", in); return 1; }
+    if (rh_spirv_specs(text, size, NULL, 0) >= 0) {
+        char *cl = rh_read_spirv(text, size, NULL, 0, &log);
+        if (!cl) { if (log) fputs(log, stderr); return 1; }
+        free(log); log = NULL;
+        free(text); text = cl;
+    }
     src = text;
     o.target = mode == 'p' || mode == 's' ? RH_GPU : RH_CPU;
     o.options = opts;
-    if (mode == 'E') res = rh_preprocess(&o, src, &log);
+    if (mode == 'l') res = strdup(src);
+    else if (mode == 'E') res = rh_preprocess(&o, src, &log);
     else {
         rh_Module *m = rh_compile(&o, &src, 1, &log);
         if (m && mode == 's') {

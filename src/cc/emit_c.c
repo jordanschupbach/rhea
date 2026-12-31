@@ -1,4 +1,4 @@
-/* IR to C, for revise to turn into machine code. The code calls nothing but
+/* IR to C, which our own compiler for this computer turns into machine code. The code calls nothing but
    the math functions, which the CPU device passes by name. A kernel becomes
      void k_NAME(struct W *w, char *args)
    and runs a whole work-group, or one work-item if the kernel has barriers. */

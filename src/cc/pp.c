@@ -60,10 +60,46 @@ static Tok *pp_lex(CC *C, File *f, const char *s, int line) {
         last = last->next = t;
         if (!*s) { t->k = T_EOF; t->bol = 1; return head.next; }
         if (pp_isdigit(*s) || (*s == '.' && pp_isdigit(s[1]))) {
-            for (s++; pp_isid(*s) || *s == '.' || ((*s == '+' || *s == '-') && strchr("eEpP", s[-1]));) s++;
+            int sep = 0;
+            for (s++; pp_isid(*s) || *s == '.' || ((*s == '+' || *s == '-') && strchr("eEpP", s[-1])) || (C->cxsrc && *s == '\'' && pp_isid(s[1]) && ++sep);) s++;
             t->k = T_NUM;
-        } else if (pp_isid(*s)) {
-            while (pp_isid(*s)) s++;
+            if (sep) { /* 1'000 */
+                char *q = cc_alloc(C, (size_t)(s - b) + 1), *w = q;
+                for (; b < s; b++) if (*b != '\'') *w++ = *b;
+                *w = 0;
+                t->s = q; t->len = (int)(w - q);
+                bol = sp = 0;
+                continue;
+            }
+        } else if (C->cxsrc && (*s == 'R' || ((*s == 'L' || *s == 'U' || *s == 'u') && (s[1] == 'R' || (s[1] == '8' && s[2] == 'R')))) && s[strcspn(s, "R") + 1] == '"') { /* R"x(..)x" */
+            const char *d, *e;
+            char *q, *w;
+            size_t n;
+            s = strchr(s, 'R');
+            d = s + 2;
+            n = strcspn(d, "(");
+            for (e = d + n + 1; *e && !(*e == ')' && !strncmp(e + 1, d, n) && e[n + 1] == '"'); e++) {}
+            if (n > 16 || !*e) cc_error(C, t, "text without end");
+            w = q = cc_alloc(C, (size_t)(s - b) + (size_t)(e - d) * 4 + 4);
+            while (b < s) *w++ = *b++;
+            *w++ = '"';
+            for (b = d + n + 1; b < e; b++) { if (*b == '\n') { *w++ = '\\'; *w++ = 'n'; line++; } else { if (*b == '"' || *b == '\\') *w++ = '\\'; *w++ = *b; } }
+            *w++ = '"'; *w = 0;
+            s = e + n + 2;
+            t->k = T_STR; t->s = q; t->len = (int)(w - q);
+            bol = sp = 0;
+            continue;
+        } else if (C->host && (*s == 'L' || *s == 'U' || *s == 'u') && (s[1] == '"' || s[1] == '\'' || (*s == 'u' && s[1] == '8' && s[2] == '"'))) { /* wide */
+            char q;
+            s += s[1] == '8' ? 2 : 1;
+            for (q = *s++; *s != q; s++) {
+                if (*s == '\\' && s[1]) s++;
+                if (*s == '\n' || !*s) cc_error(C, t, "text without end");
+            }
+            s++;
+            t->k = q == '"' ? T_STR : T_CHR;
+        } else if (pp_isid(*s) || (C->host && (unsigned char)*s >= 128)) {
+            while (pp_isid(*s) || (C->host && (unsigned char)*s >= 128)) s++;
             t->k = T_ID;
             t->id = cc_ident(C, b, (int)(s - b));
         } else if (*s == '"' || *s == '\'') {
@@ -144,6 +180,7 @@ static Tok *pp_stringize(CC *C, Tok *at, Tok *a) {
 static Tok *pp_paste(CC *C, Tok *a, Tok *b) {
     char *s = cc_alloc(C, (size_t)(a->len + b->len) + 2);
     Tok *t;
+    if (C->cxsrc && (a->k == T_STR || a->k == T_CHR) && b->k == T_ID) { t = NEW(C, Tok); *t = *a; t->next = NULL; t->id = b->id; return t; } /* "text"_suffix */
     memcpy(s, a->s, (size_t)a->len);
     memcpy(s + a->len, b->s, (size_t)b->len);
     s[a->len + b->len] = '\n';
@@ -243,12 +280,31 @@ static Tok *pp_subst(CC *C, Macro *m, Tok *at, Tok **arg, Hide *hide) { /* the r
     return head.next;
 }
 
+static void pp_pragma(CC *C, Tok *l, File *file);
 /* Replaces the macro at the front of C->in, if there is one. */
 static int pp_expand(CC *C) {
     Tok *t = C->in, *r, *q, *rest;
     Macro *m;
     char num[32];
     if (t->k != T_ID || !(m = t->id->mac) || pp_hidden(t->hide, t->id)) return 0;
+    if (m->special == 4) { /* _Pragma("text") */
+        Tok *p = t->next;
+        char *w, *d;
+        const char *e;
+        if (p->k == '(' && p->next->k == T_ID) { /* the text comes from a macro */
+            Tok *q, *l = p->next;
+            int depth = 0;
+            for (q = l; q->k != T_EOF && (q->k != ')' || depth); q = q->next) depth += q->k == '(' ? 1 : q->k == ')' ? -1 : 0;
+            if (q->k == ')') { Tok *copy = NULL, **w = &copy; for (; l != q; l = l->next) { *w = pp_copy(C, l); w = &(*w)->next; } *w = pp_copy(C, l); (*w)->k = T_EOF; (*w)->next = NULL; l = pp_expandall(C, copy); if (l->k == T_STR && l->next->k == T_EOF) { p = pp_copy(C, p); l->next = q; p->next = l; } }
+        }
+        if (p->k != '(' || p->next->k != T_STR || p->next->next->k != ')') return 0;
+        d = w = cc_alloc(C, (size_t)p->next->len + 2);
+        for (e = p->next->s + 1; e < p->next->s + p->next->len - 1; e++) { if (*e == '\\' && (e[1] == '"' || e[1] == '\\')) e++; *d++ = *e; }
+        *d++ = '\n'; *d = 0;
+        pp_pragma(C, pp_lex(C, t->file, w, t->line), t->file);
+        C->in = p->next->next->next;
+        return 1;
+    }
     if (m->special) {
         const char *name = C->linename ? C->linename : t->file ? t->file->name : "";
         if (m->special == 1) sprintf(num, "%d", t->line);
@@ -350,6 +406,7 @@ static void pp_define(CC *C, Tok *t) {
 }
 
 static int64_t pp_expr(CC *C, Tok **pt, int prec, int *uns, int eval);
+static int pp_include(CC *C, Tok *at, Tok *t, int next, int ask);
 static Node *num_parse(CC *C, Tok *t);
 static int chr_parse(CC *C, Tok *t);
 
@@ -429,10 +486,23 @@ static int64_t pp_expr(CC *C, Tok **pt, int prec, int *uns, int eval) {
     }
 }
 
+static void pp_hasinc(CC *C, Tok *t) { /* __has_include(..) becomes 0 or 1 */
+    Tok *p, *q;
+    for (p = t; p->k != T_EOF; p = p->next) if (C->host && p->k == T_ID && (pp_is(p, "__has_include") || pp_is(p, "__has_include_next")) && p->next->k == '(') {
+        q = p->next->next;
+        p->s = pp_include(C, p, q, p->len > 13, 1) ? "1" : "0";
+        while (q->k != ')' && q->k != T_EOF) q = q->next;
+        if (q->k == T_EOF) cc_error(C, p, "expected ')'");
+        p->k = T_NUM; p->len = 1;
+        p->next = q->next;
+    }
+}
+
 static int pp_cond(CC *C, Tok *t, Tok *at) {
     Tok *p, *q;
     int u;
     int64_t v;
+    pp_hasinc(C, t);
     for (p = t; p->k != T_EOF; p = p->next) if (p->k == T_ID && pp_is(p, "defined")) { /* before the macros are expanded */
         int par = p->next->k == '(';
         q = par ? p->next->next : p->next;
@@ -445,6 +515,7 @@ static int pp_cond(CC *C, Tok *t, Tok *at) {
         p->next = q;
     }
     t = pp_expandall(C, t);
+    pp_hasinc(C, t); /* a macro may contain it */
     if (t->k == T_EOF) cc_error(C, at, "expected a condition");
     v = pp_expr(C, &t, 0, &u, 1);
     if (t->k != T_EOF) cc_error(C, t, "this does not belong to the condition");
@@ -469,12 +540,12 @@ static File *pp_newfile(CC *C, const char *name, const char *text) {
     return C->files = f;
 }
 
-static void pp_include(CC *C, Tok *at, Tok *t, int next) { /* next: only in the directories after that of this file */
+static int pp_include(CC *C, Tok *at, Tok *t, int next, int ask) { /* next: only in the directories after that of this file; ask: is it there? */
     char name[1024], path[2100];
     int i, quoted = 0;
     size_t n = 0;
     File *f;
-    if (t->k != T_STR && t->k != '<') t = pp_expandall(C, t);
+    if (t->k != T_STR && t->k != '<') { if (ask) return 0; t = pp_expandall(C, t); }
     if (t->k == T_STR && t->len < 1000) { quoted = 1; n = (size_t)t->len - 2; memcpy(name, t->s + 1, n); }
     else if (t->k == '<') {
         for (t = t->next; t->k != '>'; t = t->next) {
@@ -486,9 +557,10 @@ static void pp_include(CC *C, Tok *at, Tok *t, int next) { /* next: only in the 
     } else cc_error(C, at, "expected a file name");
     name[n] = 0;
     for (i = 0; i < C->o->nheaders && !next; i++) if (!strcmp(C->o->headers[i].name, name)) {
-        for (f = C->files; f; f = f->next) if (!strcmp(f->name, name) && f->once) return;
+        if (ask) return 1;
+        for (f = C->files; f; f = f->next) if (!strcmp(f->name, name) && f->once) return 1;
         pp_push(C, pp_newfile(C, name, C->o->headers[i].text));
-        return;
+        return 1;
     }
     for (i = next ? at->file ? at->file->dir : 0 : quoted ? -1 : 0; i < C->nipath + 1; i++) {
         FILE *fp;
@@ -500,10 +572,11 @@ static void pp_include(CC *C, Tok *at, Tok *t, int next) { /* next: only in the 
         } else if (i == C->nipath) { if (!quoted) break; strcpy(path, name); }
         else snprintf(path, sizeof path, "%s/%s", C->ipath[i], name);
         for (f = C->files; f; f = f->next) if (!strcmp(f->name, path)) break;
-        if (f) { if (!f->once) pp_push(C, f); return; }
+        if (f) { if (!f->once && !ask) pp_push(C, f); return 1; }
         if ((fp = fopen(path, "rb")) != NULL) {
             Buf b = {0};
             char tmp[4096];
+            if (ask) { int dir = fread(tmp, 1, 1, fp) == 0 && ferror(fp); fclose(fp); if (dir) continue; return 1; }
             while ((n = fread(tmp, 1, sizeof tmp, fp)) > 0) buf_put(&b, tmp, n);
             if (ferror(fp)) { fclose(fp); free(b.p); continue; } /* a directory */
             fclose(fp);
@@ -513,10 +586,12 @@ static void pp_include(CC *C, Tok *at, Tok *t, int next) { /* next: only in the 
             f->dir = i + 1;
             free(b.p);
             pp_push(C, f);
-            return;
+            return 1;
         }
     }
+    if (ask) return 0;
     cc_error(C, at, "cannot find header '%s'", name);
+    return 0;
 }
 
 /* Skips the part of an #if group that is not wanted; stops before the '#' of
@@ -532,6 +607,34 @@ static void pp_skip(CC *C) {
         else if (depth ? pp_is(t, "endif") : 0) depth--;
         else if (!depth && (pp_is(t, "else") || pp_is(t, "elif") || pp_is(t, "endif"))) return;
     }
+}
+
+/* pack(n), pack(push, n), pack(pop), pack() */
+static void pp_pack(CC *C, Tok *l) {
+    int n = -1, pop = 0;
+    if (l->k != '(') return;
+    for (l = l->next; l->k != T_EOF && l->k != ')'; l = l->next) {
+        if (pp_is(l, "push")) { if (C->npacks < 32) C->packs[C->npacks++] = C->pack; }
+        else if (pp_is(l, "pop")) pop = 1;
+        else if (l->k == T_NUM) n = atoi(l->s);
+        else if (l->k != ',' && l->k != T_ID) return;
+        if (l->k == T_ID && l->next->k == ')' && n < 0) n = -2; /* push alone changes nothing */
+    }
+    if (pop) { C->pack = C->npacks ? C->packs[--C->npacks] : 0; return; }
+    if (n == -2) return;
+    if (n > 16 || n & (n - 1 + (n < 0))) n = 0;
+    C->pack = n < 0 ? 0 : n;
+}
+static void pp_pragma(CC *C, Tok *l, File *file) { /* l: what follows #pragma, ending with T_EOF */
+    if (l->k == T_ID && pp_is(l, "once") && file) file->once = 1;
+    if (l->k == T_ID && (pp_is(l, "push_macro") || pp_is(l, "pop_macro")) && l->next->k == '(' && l->next->next->k == T_STR) {
+        Tok *s = l->next->next;
+        Ident *id = cc_ident(C, s->s + 1, s->len - 2);
+        if (l->len == 10) { SavedMacro *m = NEW(C, SavedMacro); m->id = id; m->mac = id->mac; m->next = C->saved; C->saved = m; }
+        else { SavedMacro **p = &C->saved; while (*p && (*p)->id != id) p = &(*p)->next; if (*p) { id->mac = (*p)->mac; *p = (*p)->next; } }
+    }
+    if (l->k == T_ID && (pp_is(l, "OPENCL") || pp_is(l, "STDC")) && l->next && pp_is(l->next, "FP_CONTRACT") && l->next->next && pp_is(l->next->next, "OFF")) C->nocontract = 1;
+    if (C->host && l->k == T_ID && pp_is(l, "pack")) pp_pack(C, l->next);
 }
 
 static void pp_directive(CC *C) {
@@ -563,7 +666,7 @@ static void pp_directive(CC *C) {
         C->nifs--;
     } else if (pp_is(d, "define")) pp_define(C, pp_line(C));
     else if (pp_is(d, "undef")) { l = pp_line(C); if (l->k != T_ID) cc_error(C, d, "expected a macro name"); l->id->mac = NULL; }
-    else if (pp_is(d, "include") || (C->host && pp_is(d, "include_next"))) { l = pp_line(C); pp_include(C, d, l, d->len > 7); }
+    else if (pp_is(d, "include") || (C->host && pp_is(d, "include_next"))) { l = pp_line(C); pp_include(C, d, l, d->len > 7, 0); }
     else if (pp_is(d, "error")) {
         l = pp_line(C);
         cc_error(C, d, "%.*s", l->k == T_EOF ? 0 : (int)strcspn(l->at, "\n"), l->at ? l->at : "");
@@ -572,8 +675,7 @@ static void pp_directive(CC *C) {
         cc_warn(C, d, "%.*s", l->k == T_EOF ? 0 : (int)strcspn(l->at, "\n"), l->at ? l->at : "");
     } else if (pp_is(d, "pragma")) {
         l = pp_line(C);
-        if (l->k == T_ID && pp_is(l, "once") && d->file) d->file->once = 1;
-        if (l->k == T_ID && (pp_is(l, "OPENCL") || pp_is(l, "STDC")) && l->next && pp_is(l->next, "FP_CONTRACT") && l->next->next && pp_is(l->next->next, "OFF")) C->nocontract = 1;
+        pp_pragma(C, l, d->file);
     } else if (pp_is(d, "line") || d->k == T_NUM) {
         l = d->k == T_NUM ? (pp_line(C), d) : pp_expandall(C, pp_line(C));
         if (l->k == T_NUM) {
@@ -583,7 +685,8 @@ static void pp_directive(CC *C) {
             if (l->next && l->next->k == T_STR) { f = NEW(C, File); f->name = cc_strn(C, l->next->s + 1, (size_t)l->next->len - 2); f->buf = d->file->buf; }
             for (t = C->in; t->k != T_EOF; t = t->next) { t->line += add; t->file = f; }
         }
-    } else cc_error(C, d, "unknown directive #%.*s", d->len, d->s);
+    } else if (C->host && (pp_is(d, "ident") || pp_is(d, "sccs"))) pp_line(C);
+    else cc_error(C, d, "unknown directive #%.*s", d->len, d->s);
 }
 
 /* The next token after preprocessing. */

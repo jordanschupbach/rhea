@@ -18,6 +18,7 @@ static void on_big_stack(void (*fn)(void *), void *arg) { /* the compilers need 
 static void build_clear(cl_device_id d, Build *b) {
     int i;
     if (b->native) d->ops->unbuild(d, b->native);
+    if (b->vars) rhea_clReleaseMemObject(b->vars);
     rh_free(b->mod);
     for (i = 0; i < b->npre; i++) free(b->pre[i]);
     free(b->pre); free(b->options); free(b->log);
@@ -52,6 +53,8 @@ static void build_run(void *arg) {
     memset(&o, 0, sizeof o);
     o.target = j->dev->host ? RH_CPU : RH_GPU;
     o.weak_div = j->dev->weak;
+    o.no_double = j->dev->nodouble;
+    o.flush32 = j->dev->flush;
     o.simd = j->dev->simd;
     o.soft_math = o.simd || (soft && *soft == '1');
     o.check_only = j->want != CL_PROGRAM_BINARY_TYPE_EXECUTABLE;
@@ -179,7 +182,24 @@ API(cl_program, clCreateProgramWithBuiltInKernels, (cl_context c, cl_uint n, con
     for (i = 0; i < n; i++) if (!ctx_has(c, dev[i])) FAIL(CL_INVALID_DEVICE);
     FAIL(CL_INVALID_VALUE); /* there are none */
 }
-API(cl_program, clCreateProgramWithIL, (cl_context c, const void *il, size_t n, cl_int *err)) { (void)il; (void)n; if (!ISOBJ(c, MAGIC_CTX)) FAIL(CL_INVALID_CONTEXT); FAIL(CL_INVALID_OPERATION); }
+API(cl_program, clCreateProgramWithIL, (cl_context c, const void *il, size_t n, cl_int *err)) {
+    cl_program p;
+    int count;
+    if (!ISOBJ(c, MAGIC_CTX)) FAIL(CL_INVALID_CONTEXT);
+    if (!il || !n || (count = rh_spirv_specs(il, n, NULL, 0)) < 0) FAIL(CL_INVALID_VALUE);
+    if (!(p = prog_new(c))) FAIL(CL_OUT_OF_HOST_MEMORY);
+    p->il = malloc(n);
+    p->spec = calloc((size_t)count + 1, sizeof *p->spec);
+    if (!p->il || !p->spec) { rhea_clReleaseProgram(p); FAIL(CL_OUT_OF_HOST_MEMORY); }
+    memcpy(p->il, il, n);
+    p->nil = n;
+    p->nspec = rh_spirv_specs(il, n, p->spec, count);
+    p->ndev = c->ndev;
+    memcpy(p->dev, c->dev, sizeof p->dev);
+    if (err) *err = CL_SUCCESS;
+    return p;
+}
+static void il_read(void *arg) { cl_program p = arg; free(p->src); free(p->illog); p->illog = NULL; p->src = rh_read_spirv(p->il, p->nil, p->spec, p->nspec, &p->illog); }
 
 API(cl_int, clRetainProgram, (cl_program p)) { if (!ISOBJ(p, MAGIC_PROG)) return CL_INVALID_PROGRAM; atomic_fetch_add(&p->ref, 1); return CL_SUCCESS; }
 API(cl_int, clReleaseProgram, (cl_program p)) {
@@ -193,12 +213,25 @@ API(cl_int, clReleaseProgram, (cl_program p)) {
     for (i = 0; i < p->ndev; i++) build_clear(p->dev[i], &p->build[i]);
     pthread_mutex_destroy(&p->lock);
     c = p->ctx;
-    free(p->src);
+    free(p->src); free(p->il); free(p->spec); free(p->illog);
     free(p);
     return rhea_clReleaseContext(c);
 }
 API(cl_int, clSetProgramReleaseCallback, (cl_program p, void (CL_CALLBACK *fn)(cl_program, void *), void *user)) { (void)fn; (void)user; return ISOBJ(p, MAGIC_PROG) ? CL_INVALID_OPERATION : CL_INVALID_PROGRAM; }
-API(cl_int, clSetProgramSpecializationConstant, (cl_program p, cl_uint id, size_t n, const void *v)) { (void)id; (void)n; (void)v; return ISOBJ(p, MAGIC_PROG) ? CL_INVALID_OPERATION : CL_INVALID_PROGRAM; }
+API(cl_int, clSetProgramSpecializationConstant, (cl_program p, cl_uint id, size_t n, const void *v)) {
+    int i, found = 0;
+    if (!ISOBJ(p, MAGIC_PROG) || !p->il) return CL_INVALID_PROGRAM;
+    for (i = 0; i < p->nspec; i++) if (p->spec[i].id == id) {
+        if (!v || n != p->spec[i].size) return CL_INVALID_VALUE;
+        found = 1;
+        pthread_mutex_lock(&p->lock);
+        p->spec[i].value = 0;
+        memcpy(&p->spec[i].value, v, n);
+        p->spec[i].set = 1;
+        pthread_mutex_unlock(&p->lock);
+    }
+    return found ? CL_SUCCESS : CL_INVALID_SPEC_ID;
+}
 
 static cl_int prog_devices(cl_program p, cl_uint n, const cl_device_id *dev, int *idx, cl_uint *count) {
     cl_uint i;
@@ -216,20 +249,22 @@ static cl_int prog_compile(cl_program p, cl_uint n, const cl_device_id *dev, con
     if (e) return e;
     if (rh_check_options(options)) return want == CL_PROGRAM_BINARY_TYPE_EXECUTABLE ? CL_INVALID_BUILD_OPTIONS : CL_INVALID_COMPILER_OPTIONS;
     if (atomic_load(&p->kernels)) return CL_INVALID_OPERATION;
-    if (!p->src && !p->frombinary) return CL_INVALID_OPERATION;
+    if (!p->src && !p->il && !p->frombinary) return CL_INVALID_OPERATION;
     pthread_mutex_lock(&p->lock);
+    if (p->il) on_big_stack(il_read, p);
     for (i = 0; i < count; i++) {
         Build *b = &p->build[idx[i]];
         Job j;
         memset(&j, 0, sizeof j);
-        if (p->src) {
+        if (p->src || p->il) {
             build_clear(p->dev[idx[i]], b);
             b->options = strdup(options ? options : "");
         } else if (b->status == CL_BUILD_SUCCESS) continue;
         else if (b->type != CL_PROGRAM_BINARY_TYPE_EXECUTABLE || want != b->type) { e = CL_INVALID_OPERATION; continue; }
         b->status = CL_BUILD_IN_PROGRESS;
         j.dev = p->dev[idx[i]]; j.b = b; j.src = p->src; j.headers = h; j.nheaders = nh; j.want = want;
-        on_big_stack(build_run, &j);
+        if (p->il && !p->src) { b->log = p->illog ? strdup(p->illog) : NULL; b->status = CL_BUILD_ERROR; }
+        else on_big_stack(build_run, &j);
         if (!j.ok) e = want == CL_PROGRAM_BINARY_TYPE_EXECUTABLE ? CL_BUILD_PROGRAM_FAILURE : CL_COMPILE_PROGRAM_FAILURE;
     }
     pthread_mutex_unlock(&p->lock);
@@ -253,7 +288,7 @@ API(cl_int, clCompileProgram, (cl_program p, cl_uint n, const cl_device_id *dev,
     cl_int e;
     if (!ISOBJ(p, MAGIC_PROG)) return CL_INVALID_PROGRAM;
     if ((!fn && user) || (nh != 0) != (hp != NULL) || (nh != 0) != (hn != NULL)) return CL_INVALID_VALUE;
-    if (!p->src) return CL_INVALID_OPERATION;
+    if (!p->src && !p->il) return CL_INVALID_OPERATION;
     for (i = 0; i < nh; i++) if (!ISOBJ(hp[i], MAGIC_PROG) || !hp[i]->src || !hn[i]) return CL_INVALID_PROGRAM;
     if (nh && !(h = calloc(nh, sizeof *h))) return CL_OUT_OF_HOST_MEMORY;
     for (i = 0; i < nh; i++) { h[i].name = hn[i]; h[i].text = hp[i]->src; }
@@ -319,8 +354,8 @@ API(cl_int, clGetProgramInfo, (cl_program p, cl_program_info what, size_t cap, v
     case CL_PROGRAM_CONTEXT: INFO(cl_context, p->ctx);
     case CL_PROGRAM_NUM_DEVICES: INFO(cl_uint, p->ndev);
     case CL_PROGRAM_DEVICES: return info(p->dev, p->ndev * sizeof *p->dev, cap, out, ret);
-    case CL_PROGRAM_SOURCE: INFOS(p->src ? p->src : "");
-    case CL_PROGRAM_IL: return info(NULL, 0, cap, out, ret);
+    case CL_PROGRAM_SOURCE: INFOS(p->src && !p->il ? p->src : "");
+    case CL_PROGRAM_IL: return info(p->il, p->nil, cap, out, ret);
     case CL_PROGRAM_BINARY_SIZES: for (i = 0; i < p->ndev; i++) sizes[i] = bin_write(&p->build[i], NULL); return info(sizes, p->ndev * sizeof *sizes, cap, out, ret);
     case CL_PROGRAM_BINARIES:
         if (out && cap < p->ndev * sizeof(void *)) return CL_INVALID_VALUE;
@@ -356,7 +391,7 @@ API(cl_int, clGetProgramBuildInfo, (cl_program p, cl_device_id d, cl_program_bui
     case CL_PROGRAM_BUILD_OPTIONS: INFOS(b->options ? b->options : "");
     case CL_PROGRAM_BUILD_LOG: INFOS(b->log ? b->log : "");
     case CL_PROGRAM_BINARY_TYPE: INFO(cl_program_binary_type, b->type);
-    case CL_PROGRAM_BUILD_GLOBAL_VARIABLE_TOTAL_SIZE: INFO(size_t, 0);
+    case CL_PROGRAM_BUILD_GLOBAL_VARIABLE_TOTAL_SIZE: INFO(size_t, b->mod ? b->mod->nvars : 0);
     }
     return CL_INVALID_VALUE;
 }

@@ -537,7 +537,7 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     else {
         f->vkGetPhysicalDeviceFeatures2(phys, &has);
 #define NEED(h, o, x) if (h.x) o.x = VK_TRUE; else why = #x
-        NEED(has.features, on.features, shaderInt64); NEED(has.features, on.features, shaderFloat64); NEED(has.features, on.features, shaderInt16);
+        NEED(has.features, on.features, shaderInt64); if (!(getenv("RHEA_NO_DOUBLE") && *getenv("RHEA_NO_DOUBLE") == '1')) on.features.shaderFloat64 = has.features.shaderFloat64; /* few of Intel have it */ NEED(has.features, on.features, shaderInt16);
         NEED(h11, o11, storageBuffer16BitAccess);
         NEED(h12, o12, storageBuffer8BitAccess); NEED(h12, o12, shaderInt8); NEED(h12, o12, bufferDeviceAddress); NEED(h12, o12, vulkanMemoryModel);
         NEED(h12, o12, shaderBufferInt64Atomics); NEED(h12, o12, shaderSharedInt64Atomics);
@@ -566,7 +566,7 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     on.pNext = &o11; o11.pNext = &o12; o12.pNext = &o13; o13.pNext = &ow;
     ow = hw; ow.pNext = NULL;
     names[next++] = "VK_KHR_workgroup_memory_explicit_layout";
-    if (hasfma && hf.shaderFmaFloat32 && hf.shaderFmaFloat64) { of = hf; of.pNext = NULL; of.shaderFmaFloat16 = VK_FALSE; ow.pNext = &of; names[next++] = "VK_KHR_shader_fma"; g->t.fma = 1; }
+    if (hasfma && hf.shaderFmaFloat32 && (hf.shaderFmaFloat64 || !on.features.shaderFloat64)) { of = hf; of.pNext = NULL; of.shaderFmaFloat16 = VK_FALSE; of.shaderFmaFloat64 = of.shaderFmaFloat64 && on.features.shaderFloat64; ow.pNext = &of; names[next++] = "VK_KHR_shader_fma"; g->t.fma = 1; }
     if (hasstrict && hc.shaderFloatControls2) { oc = hc; oc.pNext = ow.pNext; ow.pNext = &oc; names[next++] = "VK_KHR_shader_float_controls2"; g->t.strict = 1; }
     qi.queueFamilyIndex = best;
     qi.queueCount = (uint32_t)g->nqueue;
@@ -590,13 +590,14 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     g->t.maxpush = (int)g->make.range.size;
     g->t.denorm32 = p12.shaderDenormPreserveFloat32 == VK_TRUE;
     g->t.denorm64 = p12.shaderDenormPreserveFloat64 == VK_TRUE;
-    g->t.nan = p12.shaderSignedZeroInfNanPreserveFloat32 && p12.shaderSignedZeroInfNanPreserveFloat64;
-    g->t.rte = p12.shaderRoundingModeRTEFloat32 && p12.shaderRoundingModeRTEFloat64;
+    g->t.nan = p12.shaderSignedZeroInfNanPreserveFloat32 && (p12.shaderSignedZeroInfNanPreserveFloat64 || !on.features.shaderFloat64);
+    g->t.rte = p12.shaderRoundingModeRTEFloat32 && (p12.shaderRoundingModeRTEFloat64 || !on.features.shaderFloat64);
     g->unified = pr.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     g->cached = vk_memtype(g, ~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) >= 0;
 
     d->priv = g;
     d->ops = &vk_ops;
+    d->nodouble = !on.features.shaderFloat64;
     d->type = CL_DEVICE_TYPE_GPU;
     snprintf(d->name, sizeof d->name, "%s", pr.properties.deviceName);
     d->vendor_id = pr.properties.vendorID;
@@ -605,7 +606,7 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     d->units = hasnv ? nv.shaderSMCount : hasamd ? amd.shaderEngineCount * amd.shaderArraysPerEngineCount * amd.computeUnitsPerShaderArray : 1;
     if (!d->units) d->units = 1;
     d->wave = p11.subgroupSize;
-    d->maxgroup = lim->maxComputeWorkGroupInvocations;
+    d->maxgroup = lim->maxComputeWorkGroupInvocations < RH_GROUP_GPU ? lim->maxComputeWorkGroupInvocations : RH_GROUP_GPU;
     for (i = 0; i < 3; i++) { d->maxitem[i] = lim->maxComputeWorkGroupSize[i]; g->count[i] = lim->maxComputeWorkGroupCount[i]; }
     for (i = 0; i < g->mem.memoryHeapCount; i++) if (g->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT && g->mem.memoryHeaps[i].size > d->memsize) d->memsize = g->mem.memoryHeaps[i].size;
     d->maxalloc = d->memsize / 2;
@@ -614,6 +615,7 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     d->maxalloc &= ~(cl_ulong)3;
     d->localsize = lim->maxComputeSharedMemorySize;
     d->localtype = CL_LOCAL;
+    d->svm = d->vendor_id == 0x10de; /* the addresses of others are not possible for a program, see svm.c */
     d->cacheline = d->vendor_id == 0x10de ? 128 : 64;
     d->unified = g->unified;
     d->weak = p12.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY; /* Vulkan promises little; that of NVIDIA is accurate */

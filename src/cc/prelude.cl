@@ -13,6 +13,14 @@ typedef ulong uintptr_t;
 typedef ulong event_t;
 typedef uint cl_mem_fence_flags;
 
+/* small numbers, for targets that take them for 0 only some of the time */
+#ifdef FLUSH32
+#define FZ_f32(x) (fabs(x) < 0x1p-126f ? copysign(0.0f, x) : (x))
+#else
+#define FZ_f32(x) (x)
+#endif
+#define FZ_f64(x) (x)
+
 /* ---- division and square root ----
    for GPUs whose own are only accurate in the middle of the range of numbers */
 
@@ -35,11 +43,13 @@ double __rh_div_f64(double a, double b) { /* the quotient of the mantissas, corr
     }
     n = as_double((x & 0xfffffffffffffUL) | 0x3ff0000000000000UL);
     d = as_double((y & 0xfffffffffffffUL) | 0x3ff0000000000000UL);
+    y &= 0xfffffffffffffUL;
     e = ea - eb;
     r = (double)native_recip((float)d);
     t = fma(-d, r, 1.0); r = fma(r, t, r);
     t = fma(-d, r, 1.0); r = fma(r, t, r);
     t = fma(-d, r, 1.0); r = fma(r, t, r);
+    if (y == 0xfffffffffffffUL) r = 0x1.0000000000001p-1; /* the only one that is not correctly rounded by this */
     q = n * r;
     q = fma(fma(-d, q, n), r, q);
     if (e < -1022 || (e == -1022 && q < 1)) { /* a denormal result: round only once, from the bits of the quotient and the sign of the rest */
@@ -165,24 +175,27 @@ X(long, i64, long) X(ulong, u64, long) X(float, f32, int) X(double, f64, long)
     T __rh_smoothstep_##S(T a, T b, T x) { T t = clamp((x - a) / (b - a), (T)0, (T)1); return t * t * ((T)3 - (T)2 * t); } \
     T __rh_sign_##S(T x) { return x > 0 ? (T)1 : x < 0 ? (T)-1 : x == 0 ? x : (T)0; } \
     T __rh_fdim_##S(T a, T b) { return a != a || b != b ? a + b : a > b ? a - b : (T)0; } \
-    T __rh_maxmag_##S(T a, T b) { T p = fabs(a), q = fabs(b); return p > q ? a : q > p ? b : fmax(a, b); } \
-    T __rh_minmag_##S(T a, T b) { T p = fabs(a), q = fabs(b); return p < q ? a : q < p ? b : fmin(a, b); } \
+    T __rh_maxmag_##S(T a, T b) { T p, q; a = FZ_##S(a); b = FZ_##S(b); p = fabs(a); q = fabs(b); return p > q ? a : q > p ? b : fmax(a, b); } \
+    T __rh_minmag_##S(T a, T b) { T p, q; a = FZ_##S(a); b = FZ_##S(b); p = fabs(a); q = fabs(b); return p < q ? a : q < p ? b : fmin(a, b); } \
     T __rh_divide_##S(T a, T b) { return a / b; } \
     T __rh_recip_##S(T a) { return (T)1 / a; } \
     T __rh_rsqrt_##S(T a) { return (T)1 / sqrt(a); } \
     T __rh_round_##S(T x) { T t = trunc(x); return copysign(fabs(x - t) >= (T)0.5 ? t + copysign((T)1, x) : t, x); } \
     T __rh_modf_##S(T x, T *p) { T t = trunc(x); *p = t; return copysign(isinf(x) ? (T)0 : x - t, x); } \
     T __rh_fract_##S(T x, T *p) { \
-        T f = floor(x), r = x - f; \
+        T f, r; \
+        x = FZ_##S(x); f = floor(x); r = x - f; \
         *p = f; \
         return isnan(x) ? x : isinf(x) ? copysign((T)0, x) : x == 0 ? x : fmin(r, ASF((I)(((U)BIAS << MANT) - 1))); \
     } \
     T __rh_nextafter_##S(T x, T y) { \
-        I i = ASI(x); \
+        const I sign = (I)((U)1 << (sizeof(T) * 8 - 1)); \
+        I i = ASI(x), j = ASI(y), a = i & ~sign, b = j & ~sign, less; \
         if (x != x || y != y) return x + y; \
-        if (x == y) return y; \
-        if (x == 0) return copysign(ASF((I)1), y); \
-        return ASF((x < y) == (x > 0) ? i + 1 : i - 1); \
+        if (i == j || (a == 0 && b == 0)) return y; \
+        if (a == 0) return ASF((j & sign) | 1); /* only integers: the target may take small numbers for 0 */ \
+        less = i < 0 ? (j >= 0 || a > b) : (j >= 0 && a < b); \
+        return ASF(less == (i > 0) ? i + 1 : i - 1); \
     } \
     int __rh_ilogb_##S(T x) { \
         I i = ASI(x) & (I)(~(U)0 >> 1); \
@@ -200,44 +213,49 @@ X(long, i64, long) X(ulong, u64, long) X(float, f32, int) X(double, f64, long)
         return x * ASF((I)(n + BIAS) << MANT); \
     } \
     T __rh_frexp_##S(T x, int *p) { \
-        int e; \
+        const I sign = (I)((U)1 << (sizeof(T) * 8 - 1)); \
+        I a = ASI(x) & ~sign; \
+        int e = (int)(a >> MANT), n; \
         *p = 0; \
-        if (x == 0 || !isfinite(x)) return x; \
-        e = __rh_ilogb_##S(x) + 1; \
-        *p = e; \
-        return __rh_ldexp_##S(__rh_ldexp_##S(x, -(e / 2)), e / 2 - e); \
+        if (a == 0 || e == 2 * BIAS + 1) return x; \
+        if (!e) { n = (int)clz(a) - (int)(sizeof(T) * 8 - 1 - MANT); a <<= n; e = 1 - n; } \
+        *p = e - (BIAS - 1); \
+        return ASF((ASI(x) & sign) | (a & (((I)1 << MANT) - 1)) | (I)(BIAS - 1) << MANT); \
     } \
-    /* exact, by long division; *q gets the low bits of the quotient */ \
-    T __rh_modq_##S(T x, T y, int *q) { \
+    /* exact, by long division; *q gets the low bits of the quotient; near: rounded to the nearest, else towards 0 */ \
+    T __rh_modq_##S(T x, T y, int *q, int near) { \
         I a = ASI(x) & (I)(~(U)0 >> 1), b = ASI(y) & (I)(~(U)0 >> 1); \
         int ea = (int)(a >> MANT), eb = (int)(b >> MANT), n = 0; \
         *q = 0; \
         if (b == 0 || ea == 2 * BIAS + 1 || y != y) return (T)NAN; \
-        if (a < b) return x; \
+        if (a < b && (!near || eb == 2 * BIAS + 1)) return x; \
         if (ea) a = (a & (((I)1 << MANT) - 1)) | ((I)1 << MANT); \
         else { n = (int)clz(a) - (int)(sizeof(T) * 8 - 1 - MANT); a <<= n; ea = 1 - n; } \
         if (eb == 2 * BIAS + 1) return x; \
         if (eb) b = (b & (((I)1 << MANT) - 1)) | ((I)1 << MANT); \
         else { n = (int)clz(b) - (int)(sizeof(T) * 8 - 1 - MANT); b <<= n; eb = 1 - n; } \
         n = 0; \
+        if (ea + 1 < eb) return x; /* less than half of y */ \
+        if (ea < eb) { b <<= 1; eb = ea; } \
         for (; ea > eb; ea--) { n <<= 1; if (a >= b) { a -= b; n |= 1; } a <<= 1; } \
         n <<= 1; \
         if (a >= b) { a -= b; n |= 1; } \
+        if (near && (a > b - a || (a == b - a && (n & 1)))) { a = b - a; n++; x = ASF(ASI(x) ^ (I)((U)1 << (sizeof(T) * 8 - 1))); } \
         *q = n; \
         if (a == 0) return copysign((T)0, x); \
         { \
-            T r = (T)a; /* exact: a has at most MANT + 1 bits */ \
-            r = __rh_ldexp_##S(r, ea - BIAS - MANT); \
-            return copysign(r, x); \
+            I s = ASI(x) & (I)((U)1 << (sizeof(T) * 8 - 1)); \
+            int k = (int)clz(a) - (int)(sizeof(T) * 8 - 1 - MANT); /* a has at most MANT + 1 bits */ \
+            if (ea - k > 0) return ASF(s | (((I)(ea - k) << MANT) + ((a << k) - ((I)1 << MANT)))); \
+            return ASF(s | (ea > 0 ? a << (ea - 1) : a >> (1 - ea))); /* below 2^(1 - BIAS) */ \
         } \
     } \
-    T __rh_fmod_##S(T x, T y) { int q; return __rh_modq_##S(x, y, &q); } \
+    T __rh_fmod_##S(T x, T y) { int q; return __rh_modq_##S(x, y, &q, 0); } \
     T __rh_remquo_##S(T x, T y, int *p) { \
         int q; \
-        T r = __rh_modq_##S(x, y, &q), a = fabs(r), b = fabs(y); \
+        T r = __rh_modq_##S(x, y, &q, 1); \
         *p = 0; \
         if (r != r) return r; \
-        if (!isinf(y) && (b < (T)1 ? a + a > b || (a + a == b && (q & 1)) : a > (T)0.5 * b || (a == (T)0.5 * b && (q & 1)))) { r = copysign(a - b, x) ; if (a - b < 0) r = x < 0 ? b - a : a - b; if (r == 0) r = copysign((T)0, x); q++; } \
         q &= 127; \
         *p = (ASI(x) ^ ASI(y)) < 0 ? -q : q; \
         return r; \
@@ -261,9 +279,26 @@ X(double, f64, long, ulong, as_long, as_double, 52, 2047L, 1023, 0, )
     }
 STEP(float, f32, int, as_int, as_float)
 STEP(double, f64, long, as_long, as_double)
-float __rh_rndf_i32(int x, int m) { double d = (double)x; float r = (float)x; return __rh_dir_f32(r, x < 0, (double)r > d, (double)r < d, m); }
-float __rh_rndf_u32(uint x, int m) { double d = (double)x; float r = (float)x; return __rh_dir_f32(r, 0, (double)r > d, (double)r < d, m); }
-float __rh_rndf_f64(double x, int m) { float r = (float)x; return __rh_dir_f32(r, x < 0, (double)r > x, (double)r < x, m); }
+float __rh_rndf_i32(int x, int m) { float r = (float)x; return __rh_dir_f32(r, x < 0, (long)r > (long)x, (long)r < (long)x, m); }
+float __rh_rndf_u32(uint x, int m) { float r = (float)x; return __rh_dir_f32(r, 0, (long)r > (long)x, (long)r < (long)x, m); }
+float __rh_rndf_f64(double x, int mode) { /* like __rh_f2h_f64: exact for small results too, which the target may take for 0 */
+    ulong b = as_ulong(x), m = b & 0xfffffffffffffUL, rest, half_;
+    uint s = (uint)(b >> 32) & 0x80000000u, r;
+    int e = (int)(b >> 52) & 2047, sh = 29;
+    if (e == 2047) return as_float(s | 0x7f800000u | (m ? 0x400000u | (uint)(m >> 29) : 0));
+    if ((b << 1) == 0) return as_float(s);
+    e -= 896;
+    if (mode == 2) mode = 0; else if (mode == 3) mode = s ? 0 : 2; else if (mode == 4) mode = s ? 2 : 0; /* 0 down, 1 nearest, 2 up */
+    if (e >= 255) return as_float(s | (mode ? 0x7f800000u : 0x7f7fffffu));
+    m |= 1UL << 52;
+    if (e <= 0) { sh += 1 - e; e = 0; if (sh > 62) sh = 62; }
+    else m ^= 1UL << 52;
+    r = ((uint)e << 23) + (uint)(m >> sh);
+    rest = m & ((1UL << sh) - 1);
+    half_ = 1UL << (sh - 1);
+    if (mode == 2 ? rest != 0 : mode == 1 && (rest > half_ || (rest == half_ && (r & 1)))) r++;
+    return as_float(s | r);
+}
 #define RI(T, S, F) \
     T __rh_##F##_i64(long x, int m) { T r = (T)x; int big = r >= (T)0x1p63; return __rh_dir_##S(r, x < 0, big || (long)r > x, !big && (long)r < x, m); } \
     T __rh_##F##_u64(ulong x, int m) { T r = (T)x; int big = r >= (T)0x1p64; return __rh_dir_##S(r, 0, big || (ulong)r > x, !big && (ulong)r < x, m); }
@@ -296,7 +331,23 @@ ushort __rh_f2h_f64(double x, int mode) {
     if (mode == 2 ? rest != 0 : mode == 1 && (rest > half_ || (rest == half_ && (r & 1)))) r++;
     return (ushort)(s | r);
 }
-ushort __rh_f2h_f32(float x, int mode) { return __rh_f2h_f64((double)x, mode); }
+ushort __rh_f2h_f32(float x, int mode) { /* the same with a float */
+    uint b = as_uint(x), m = b & 0x7fffff, rest, half_, s = b >> 16 & 0x8000, r;
+    int e = (int)(b >> 23) & 255, sh = 13;
+    if (e == 255) return (ushort)(s | 0x7c00 | (m ? 0x200 | m >> 13 : 0));
+    e -= 112;
+    if (mode == 2) mode = 0; else if (mode == 3) mode = s ? 0 : 2; else if (mode == 4) mode = s ? 2 : 0;
+    if (e >= 31) return (ushort)(s | (mode ? 0x7c00 : 0x7bff));
+    if ((b << 1) == 0) return (ushort)s;
+    if (e > -112) m |= 1u << 23; /* below it is a denormal number, less than all of half */
+    if (e <= 0) { sh += 1 - e; e = 0; if (sh > 30) sh = 30; }
+    else m ^= 1u << 23;
+    r = ((uint)e << 10) + (m >> sh);
+    rest = m & ((1u << sh) - 1);
+    half_ = 1u << (sh - 1);
+    if (mode == 2 ? rest != 0 : mode == 1 && (rest > half_ || (rest == half_ && (r & 1)))) r++;
+    return (ushort)(s | r);
+}
 
 /* ---- float ---- */
 
@@ -429,7 +480,14 @@ float __rh_reduce_f32(float x, int *q) { /* x - q pi/2 */
         *q = (int)(p >> 62);
         f = (long)(p << 2);                                  /* to [-1/2, 1/2) */
         if (f < 0) (*q)++;
+#ifdef NO_DOUBLE
+        f >>= 2;
+        k = (float)f;                                        /* f = k + the rest, times pi/2 in two parts */
+        r = k * 0x1.921fb6p-62f;
+        r += fma(k, 0x1.921fb6p-62f, -r) + (k * -0x1.777a5cp-87f + (float)(f - (long)k) * 0x1.921fb6p-62f);
+#else
         r = (float)((double)f * 0x1.921fb54442d18p-64);
+#endif
         if (i < 0) { *q = -*q; r = -r; }
         return r;
     }
@@ -791,13 +849,14 @@ X(double, f64, 300.0, 0x1p40, 0x1p-28)
         m = __rh_maxabs_##S##_##N(a); \
         if (m == 0 || s != s) return a; \
         if (isinf(m)) { a = select((V)0, copysign((V)1, a), isinf(a)); m = (T)1; } \
-        a *= m < (T)1 ? UP : m > (T)1 ? DOWN : (T)1; \
+        if (m > (T)1) return a * rsqrt(__rh_dot_##S##_##N(a * DOWN, a * DOWN)) * DOWN; /* small elements must not vanish before the end */ \
+        if (m < (T)1) a *= UP; \
         return a * rsqrt(__rh_dot_##S##_##N(a, a)); \
     } \
     T __rh_fast_length_##S##_##N(V a) { return sqrt(__rh_dot_##S##_##N(a, a)); } \
     T __rh_fast_distance_##S##_##N(V a, V b) { return __rh_fast_length_##S##_##N(a - b); } \
     V __rh_fast_normalize_##S##_##N(V a) { T s = __rh_dot_##S##_##N(a, a); return s == 0 ? a : a * rsqrt(s); }
-#define Y(N, V, W) X(float, V, f32, N, 0x1p-100f, 0x1p100f, 0x1p70f, 0x1p-70f) X(double, W, f64, N, 0x1p-900, 0x1p900, 0x1p600, 0x1p-600)
+#define Y(N, V, W) X(float, V, f32, N, 0x1p-100f, 0x1p100f, 0x1p100f, 0x1p-100f) X(double, W, f64, N, 0x1p-900, 0x1p900, 0x1p600, 0x1p-600)
 Y(2, float2, double2) Y(3, float3, double3) Y(4, float4, double4)
 #undef X
 #undef Y
@@ -834,7 +893,9 @@ float __rh_acos_f32(float x) {
     return x > 0 ? t : 3.14159274f - (t + 8.74227766e-8f);
 }
 float __rh_cbrt_f32(float x) {
-    float a = fabs(x), t, u, r, s = 1.0f;
+    float a, t, u, r, s = 1.0f;
+    x = FZ_f32(x);
+    a = fabs(x);
     if (x == 0 || !isfinite(x)) return x;
     if (a < 0x1p-126f) { a *= 0x1p24f; s = 0x1p-8f; }
     t = as_float(as_int(a) / 3 + 709958130);
@@ -951,8 +1012,85 @@ double __rh_erfc_f64(double x) {
     }
     return x > 0 ? __rh_erfcx(a) : 2.0 - __rh_erfcx(a);
 }
+/* ---- float only ----
+   for GPUs without double; the constants are Chebyshev fits */
+
+#ifdef NO_DOUBLE
+__constant float __rh_erf_c[8] = {1.128379167e+00f, -3.761263848e-01f, 1.128378262e-01f, -2.686543831e-02f, 5.221053413e-03f, -8.484396551e-04f, 1.126825389e-04f, -9.673590811e-06f};
+__constant float __rh_erfc_c[12] = {6.265040291e-01f, -6.781055300e-02f, -2.378114678e-02f, 6.482257468e-02f, -5.963684499e-02f, 3.415411777e-02f, -1.188509539e-02f, 1.263699787e-03f, 9.434414500e-04f, -3.852598682e-04f, -5.021174831e-05f, 5.192743089e-05f};
+__constant float __rh_gam_c[13] = {9.999999998e-01f, -5.772155984e-01f, 9.890521181e-01f, -9.073895576e-01f, 9.806417430e-01f, -9.740218555e-01f, 9.547031353e-01f, -8.673792683e-01f, 6.871419475e-01f, -4.353099711e-01f, 1.995653119e-01f, -5.749988317e-02f, 7.711878457e-03f};
+__constant float __rh_lgam_c[12] = {4.831289413e-01f, -1.459598563e-01f, 6.291255866e-02f, -3.131041665e-02f, 1.677378576e-02f, -9.399033177e-03f, 5.615771003e-03f, -3.366808183e-03f, 1.382374435e-03f, -7.394935389e-04f, 1.452392383e-03f, -9.572054523e-04f};
+float __rh_polyf(float x, __constant float *c, int n) { float r = c[n - 1]; int i; for (i = n - 2; i >= 0; i--) r = fma(r, x, c[i]); return r; }
+float __rh_erfcpos(float a) { /* erfc for a >= 0.75 */
+    float z = a * a, e = fma(a, a, -z);
+    if (a > 10.5f) return 0.0f;
+    return __rh_exp2x_f32(-z, -e) * (__rh_polyf((a - 3.0f) / (a + 3.0f), __rh_erfc_c, 12) / (a + 0.5f));
+}
+float __rh_erf_f32(float x) {
+    float a = fabs(x);
+    if (x != x) return x;
+    if (a < 1.0f) return x * __rh_polyf(x * x, __rh_erf_c, 8);
+    return copysign(a > 4.0f ? 1.0f : 1.0f - __rh_erfcpos(a), x);
+}
+float __rh_erfc_f32(float x) {
+    if (x != x) return x;
+    if (fabs(x) < 0.75f) return 1.0f - x * __rh_polyf(x * x, __rh_erf_c, 8);
+    return x < 0 ? 2.0f - __rh_erfcpos(-x) : __rh_erfcpos(x);
+}
+float __rh_tgamma_f32(float x) { /* gamma of a number from 1 to 2, times or divided by the steps from there to x */
+    float p = 1.0f, l = 0.0f, h, s = 1.0f, y = x;
+    if (x != x || x == as_float(0x7f800000)) return x;
+    if (x == 0) return copysign(as_float(0x7f800000), x);
+    if (x < 0 && x == floor(x)) return as_float(0x7fc00000);
+    if (x > 35.05f) return as_float(0x7f800000);
+    if (x < -43.0f) return ((int)floor(x) & 1) ? -0.0f : 0.0f;
+    if (x >= 1.0f) {
+        p = 0x1p-10f; /* it may be too large when the result is not */
+        while (y >= 2.0f) { y -= 1.0f; h = p * y; l = l * y + fma(p, y, -h); p = h; }
+        h = __rh_polyf(y - 1.0f, __rh_gam_c, 13);
+        return fma(h, p, h * l) * 0x1p10f;
+    }
+    if (x < -30.0f) p = s = 0x1p-40f;
+    while (y < 1.0f) { h = p * y; l = l * y + fma(p, y, -h); p = h; y += 1.0f; }
+    return __rh_polyf(y - 1.0f, __rh_gam_c, 13) / (p + l) * s;
+}
+float __rh_lgampos(float x) {
+    float p = 1.0f;
+    if (x >= 8.0f) { float r = 1.0f / x; return x > 1e8f ? x * (log(x) - 1.0f) : fma(x - 0.5f, log(x), -x) + 0.918938533f + r * fma(r * r, -0.00277777778f, 0.0833333333f); }
+    if (x < 0.75f) { p = -log(x); x += 1.0f; return p + (x - 1.0f) * (x - 2.0f) * __rh_polyf(x - 1.5f, __rh_lgam_c, 12); }
+    while (x > 2.25f) { x -= 1.0f; p *= x; }
+    p = p == 1.0f ? 0.0f : log(p);
+    return p + (x - 1.0f) * (x - 2.0f) * __rh_polyf(x - 1.5f, __rh_lgam_c, 12);
+}
+float __rh_lgamma_r_f32(float x, int *s) {
+    float a = fabs(x), t;
+    *s = 1;
+    if (x != x) return x;
+    if (a == as_float(0x7f800000)) return a;
+    if (x == 0) { if (as_int(x) < 0) *s = -1; return as_float(0x7f800000); }
+    if (x > 0) return __rh_lgampos(x);
+    if (x == floor(x)) { *s = 0; return as_float(0x7f800000); }
+    if ((int)floor(x) & 1) *s = -1;
+    if (a < 1e-7f) return -log(a);
+    t = fabs(sinpi(x));
+    return 1.14472989f - log(a * t) - __rh_lgampos(a);
+}
+float __rh_lgamma_f32(float x) { int s; return __rh_lgamma_r_f32(x, &s); }
+/* the bits of the double, for printf */
+#define Y(N) ulong##N __rh_widen_f32_##N(float##N x) { \
+    uint##N u = as_uint##N(x), e = u >> 23 & 255; ulong##N r = convert_ulong##N(u & 0x7fffffff) << 29; \
+    r += convert_ulong##N(select(select((uint##N)896u, (uint##N)1792u, e == 255u), (uint##N)0u, e == 0u)) << 52; r = select(r, (ulong##N)0ul, convert_long##N(e == 0u)); return r | convert_ulong##N(u >> 31) << 63; }
+ulong __rh_widen_f32_1(float x) {
+    uint u = as_uint(x), e = u >> 23 & 255;
+    if (e == 0) return (ulong)(u >> 31) << 63;
+    return (ulong)(u >> 31) << 63 | (((ulong)(u & 0x7fffffff) << 29) + ((ulong)(e == 255 ? 1792 : 896) << 52));
+}
+Y(2) Y(3) Y(4) Y(8) Y(16)
+#undef Y
+#else
 float __rh_erf_f32(float x) { return (float)__rh_erf_f64((double)x); }
 float __rh_erfc_f32(float x) { return (float)__rh_erfc_f64((double)x); }
+#endif
 
 /* the gamma function, after Lanczos with the coefficients of Boost and musl */
 __constant double __rh_gam_n[13] = {23531376880.410759688572007674451636754734846804940, 42919803642.649098768957899047001988850926355848959, 35711959237.355668049440185451547166705960488635843,
@@ -999,9 +1137,11 @@ double __rh_lgamma_r_f64(double x, int *p) {
     return r;
 }
 double __rh_lgamma_f64(double x) { int s; return __rh_lgamma_r_f64(x, &s); }
+#ifndef NO_DOUBLE
 float __rh_tgamma_f32(float x) { return (float)__rh_tgamma_f64((double)x); }
 float __rh_lgamma_r_f32(float x, int *p) { return (float)__rh_lgamma_r_f64((double)x, p); }
 float __rh_lgamma_f32(float x) { int s; return (float)__rh_lgamma_r_f64((double)x, &s); }
+#endif
 
 #undef ALLINT
 #undef STEP

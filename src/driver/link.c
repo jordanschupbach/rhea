@@ -1,6 +1,6 @@
 /* Links ELF object files for x86-64 Linux. Everything is position independent and
    bound at the start; offsets in the file are equal to addresses. Debug information
-   and .eh_frame are left out. */
+   is left out. .eh_frame, which exceptions need, gets an index (.eh_frame_hdr). */
 #include "../cc/elf.h"
 #include "link.h"
 #include <errno.h>
@@ -11,11 +11,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { S_INTERP, S_HASH, S_DYNSYM, S_DYNSTR, S_VERSYM, S_VERDEF, S_VERNEED, S_RELA, S_RODATA, S_INIT, S_PLT, S_TEXT, S_FINI,
+enum { S_INTERP, S_HASH, S_DYNSYM, S_DYNSTR, S_VERSYM, S_VERDEF, S_VERNEED, S_RELA, S_RODATA, S_EHFRAME, S_EHHDR, S_INIT, S_PLT, S_TEXT, S_FINI,
        S_TDATA, S_TBSS, S_PREINIT, S_INITARR, S_FINIARR, S_RELRO, S_DYNAMIC, S_GOT, S_DATA, S_BSS, S_SYMTAB, S_STRTAB, S_SHSTR, S_COUNT };
 static const struct { const char *name; int type, flags, entsize; } desc[S_COUNT] = {
     {".interp", SHT_PROGBITS_, SHF_A, 0}, {".hash", SHT_HASH_, SHF_A, 4}, {".dynsym", SHT_DYNSYM_, SHF_A, 24}, {".dynstr", SHT_STRTAB_, SHF_A, 0}, {".gnu.version", SHT_VERSYM_, SHF_A, 2}, {".gnu.version_d", SHT_VERDEF_, SHF_A, 0}, {".gnu.version_r", SHT_VERNEED_, SHF_A, 0},
-    {".rela.dyn", SHT_RELA_, SHF_A, 24}, {".rodata", SHT_PROGBITS_, SHF_A, 0}, {".init", SHT_PROGBITS_, SHF_A | SHF_X, 0}, {".plt", SHT_PROGBITS_, SHF_A | SHF_X, 0}, {".text", SHT_PROGBITS_, SHF_A | SHF_X, 0}, {".fini", SHT_PROGBITS_, SHF_A | SHF_X, 0},
+    {".rela.dyn", SHT_RELA_, SHF_A, 24}, {".rodata", SHT_PROGBITS_, SHF_A, 0}, {".eh_frame", SHT_PROGBITS_, SHF_A, 0}, {".eh_frame_hdr", SHT_PROGBITS_, SHF_A, 0}, {".init", SHT_PROGBITS_, SHF_A | SHF_X, 0}, {".plt", SHT_PROGBITS_, SHF_A | SHF_X, 0}, {".text", SHT_PROGBITS_, SHF_A | SHF_X, 0}, {".fini", SHT_PROGBITS_, SHF_A | SHF_X, 0},
     {".tdata", SHT_PROGBITS_, SHF_A | SHF_W | SHF_TLS_, 0}, {".tbss", SHT_NOBITS_, SHF_A | SHF_W | SHF_TLS_, 0}, {".preinit_array", 16, SHF_A | SHF_W, 8}, {".init_array", SHT_INIT_ARRAY_, SHF_A | SHF_W, 8}, {".fini_array", SHT_FINI_ARRAY_, SHF_A | SHF_W, 8}, {".data.rel.ro", SHT_PROGBITS_, SHF_A | SHF_W, 0},
     {".dynamic", SHT_DYNAMIC_, SHF_A | SHF_W, 16}, {".got", SHT_PROGBITS_, SHF_A | SHF_W, 8}, {".data", SHT_PROGBITS_, SHF_A | SHF_W, 0}, {".bss", SHT_NOBITS_, SHF_A | SHF_W, 0}, {".symtab", SHT_SYMTAB_, 0, 24}, {".strtab", SHT_STRTAB_, 0, 0}, {".shstrtab", SHT_STRTAB_, 0, 0}};
 
@@ -33,6 +33,7 @@ typedef struct {
     int got, gottp, gd, plt;               /* offset + 1 */
     int dyn, ver;                          /* index in .dynsym; version, | 0x8000 if it is hidden */
     int forced;                            /* the version script makes it local */
+    int copied;                            /* a variable of a library that lives in the program: 1, or 2 for its other names */
 } LSym;
 typedef struct { uint64_t off; int kind, sym; uint64_t add; } GotRel; /* what .got needs: kind of relocation */
 typedef struct Ver { struct Ver *next; const char *name, *after; char **global, **local; int nglobal, nlocal, idx; } Ver;
@@ -43,7 +44,7 @@ struct Link {
     LSym *sym; int nsym, csym, *hash;
     Buf s[S_COUNT]; uint64_t size[S_COUNT], addr[S_COUNT]; int align[S_COUNT];
     uint64_t *gotat;
-    int statictls, gotld, nrela, undefined;
+    int statictls, gotld, nrela, undefined, nfde;
     Ver *vers;
     uint64_t tls, tlssize; int tlsalign;
 };
@@ -83,6 +84,8 @@ char *file_read(const char *path, size_t *n) {
     return p;
 }
 
+static uint64_t up(uint64_t a, uint64_t b) { return (a + b - 1) / b * b; }
+
 /* ---- symbols ---- */
 
 static unsigned sym_hash(const char *s) { unsigned h = 5381; while (*s) h = h * 33 ^ (unsigned char)*s++; return h & (HASHES - 1); }
@@ -106,7 +109,8 @@ static const char *part(const char *s) { const char *e = strrchr(s, '/'); return
 
 static int section(Obj *o, EShdr *h) { /* the section of the output it goes to, or -1 */
     const char *n = o->p + o->sh[o->h->shstrndx].offset + h->name;
-    if (!(h->flags & SHF_A) || h->type == SHT_NOTE_ || !strncmp(n, ".eh_frame", 9) || !strncmp(n, ".note", 5)) return -1;
+    if (!(h->flags & SHF_A) || h->type == SHT_NOTE_ || !strncmp(n, ".note", 5)) return -1;
+    if (!strcmp(n, ".eh_frame")) return S_EHFRAME;
     if (h->flags & SHF_TLS_) return h->type == SHT_NOBITS_ ? S_TBSS : S_TDATA;
     if (h->flags & SHF_X) return !strcmp(n, ".init") ? S_INIT : !strcmp(n, ".fini") ? S_FINI : S_TEXT;
     if (!(h->flags & SHF_W)) return S_RODATA;
@@ -115,6 +119,20 @@ static int section(Obj *o, EShdr *h) { /* the section of the output it goes to, 
     if (h->type == 16) return S_PREINIT;
     if (h->type == SHT_NOBITS_) return S_BSS;
     return !strncmp(n, ".data.rel.ro", 12) ? S_RELRO : S_DATA;
+}
+
+static uint64_t eh_size(Link *L, const char *name, const char *p, uint64_t n) { /* the records of .eh_frame without the end mark; counts the functions */
+    uint64_t at = 0;
+    uint32_t w[2];
+    while (at + 4 <= n) {
+        memcpy(w, p + at, 4);
+        if (!w[0]) break;
+        if (w[0] == 0xffffffff || w[0] < 4 || w[0] % 4 || at + 4 + w[0] > n) fail("%s: .eh_frame is damaged", name);
+        memcpy(w + 1, p + at + 4, 4);
+        L->nfde += w[1] != 0;
+        at += 4 + w[0];
+    }
+    return at;
 }
 
 void link_bytes(Link *L, const char *name, char *p, size_t n) {
@@ -135,6 +153,7 @@ void link_bytes(Link *L, const char *name, char *p, size_t n) {
         if (k < 0) continue;
         if ((int)h->align > L->align[k]) L->align[k] = (int)h->align;
         o->out[i] = k;
+        if (k == S_EHFRAME) { uint64_t z = eh_size(L, name, p + h->offset, h->size); o->at[i] = L->size[k]; put(&L->s[k], p + h->offset, z); L->size[k] += z; continue; } /* one after the other: zeros would end it */
         if (k == S_INIT || k == S_FINI) { /* pieces of one function: nothing may come between them */ }
         else if (h->align > 1) { uint64_t to = (L->size[k] + h->align - 1) / h->align * h->align; if (k != S_BSS && k != S_TBSS) { if (k == S_TEXT) while (L->s[k].n < to) put(&L->s[k], "\xcc", 1); else put(&L->s[k], NULL, to - L->size[k]); } L->size[k] = to; }
         o->at[i] = L->size[k];
@@ -437,6 +456,37 @@ static int tslot(Link *L, Obj *o, int sym, int kind, int make) {
     return tslots[ntslots++].at = got(L, kind == RTLSGD ? 2 : 1);
 }
 
+/* Code that was not made for libraries uses variables of a library directly. The program
+   gets a place for such a variable; the dynamic linker copies its value there and
+   the library uses that place too, under each name that it has. */
+static void copied(Link *L, int k) {
+    Lib *l = L->sym[k].lib;
+    ESym *y = NULL;
+    uint64_t al = 64, at, n;
+    int i;
+    for (i = 1; i < l->nsym; i++) if (l->sym[i].shndx && !strcmp(l->str + l->sym[i].name, L->sym[k].name) && !(l->ver && l->ver[i] & 0x8000)) { y = &l->sym[i]; break; }
+    if (!y || !y->size) fail("'%s' in %s has no size", L->sym[k].name, l->path);
+    while (y->value & (al - 1)) al /= 2;
+    n = y->size;
+    if ((int)al > L->align[S_BSS]) L->align[S_BSS] = (int)al;
+    at = up(L->size[S_BSS], al);
+    L->size[S_BSS] = at + n;
+    for (i = 1; i < l->nsym; i++) {
+        ESym *z = &l->sym[i];
+        LSym *s;
+        int q;
+        if (z->shndx != y->shndx || z->value != y->value || z->info >> 4 == STB_LOCAL_ || (l->ver && (l->ver[i] & 0x8000 || !l->ver[i]))) continue;
+        q = sym_get(L, l->str + z->name);
+        s = &L->sym[q];
+        if (s->def && s->def != U_LIB) continue;
+        s->def = U_COMMON; s->value = at; s->size = n; s->type = z->info & 15; s->weak = z->info >> 4 == STB_WEAK_;
+        s->lib = l; s->libver = l->ver && l->ver[i] < l->nver ? l->ver[i] : 0;
+        s->copied = q == k ? 1 : 2;
+        s->dyn = -1;
+    }
+    L->nrela++;
+}
+
 static void scan(Link *L) { /* what the relocations need */
     Rels x = {0};
     size_t i;
@@ -455,6 +505,7 @@ static void scan(Link *L) { /* what the relocations need */
             break;
         case RPC32: case RPLT32:
             if (!t.s || !outside(L, t.s)) { if (t.s && !t.s->def && !t.s->plt && type == RPLT32) { t.s->plt = (int)L->size[S_PLT] + 1; L->size[S_PLT] += 8; if (!t.s->got) t.s->got = got(L, 1); } break; }
+            if (type == RPC32 && !L->o.shared && t.s->def == U_LIB && t.s->type == 1) { copied(L, (int)(t.s - L->sym)); break; }
             if (type == RPC32 && t.s->type != STT_FUNC_ && t.s->type != STT_IFUNC_ && !(t.s->def == U_LIB && !t.s->type)) fail("%s: '%s' is in a shared library; compile the file with -fPIC", x.o->name, name);
             if (!t.s->plt) { t.s->plt = (int)L->size[S_PLT] + 1; L->size[S_PLT] += 8; }
             if (!t.s->got) t.s->got = got(L, 1);
@@ -477,10 +528,61 @@ static void scan(Link *L) { /* what the relocations need */
     }
 }
 
-static uint64_t up(uint64_t a, uint64_t b) { return (a + b - 1) / b * b; }
 static unsigned elf_hash(const char *s) { unsigned h = 0, g; for (; *s; s++) { h = (h << 4) + (unsigned char)*s; if ((g = h & 0xf0000000) != 0) h ^= g >> 24; h &= ~g; } return h; }
 static void rela(Link *L, uint64_t off, uint64_t sym, int type, uint64_t add) { ERela r; r.offset = off; r.info = sym << 32 | (uint32_t)type; r.add = (int64_t)add; put(&L->s[S_RELA], &r, sizeof r); }
 static void got_put(Link *L, uint64_t at, uint64_t v) { memcpy(L->s[S_GOT].p + at, &v, 8); }
+
+/* ---- where exceptions find the functions ---- */
+
+static uint64_t leb(const unsigned char **p) { uint64_t v = 0; int s = 0; do v |= (uint64_t)(**p & 127) << s, s += 7; while (*(*p)++ & 128); return v; }
+
+typedef struct { int32_t pc, fde; } EhEntry;
+static int by_pc(const void *a, const void *b) { int32_t x = ((const EhEntry *)a)->pc, y = ((const EhEntry *)b)->pc; return x < y ? -1 : x > y; }
+
+static int cie_encoding(const unsigned char *p) { /* how the records of a CIE (at its version) write addresses */
+    const char *aug = (const char *)p + 1;
+    int version = *p, enc = 0;
+    p += 2 + strlen(aug);
+    leb(&p); leb(&p);
+    if (version == 1) p++; else leb(&p);
+    if (*aug++ != 'z') return 0;
+    leb(&p);
+    for (; *aug; aug++) {
+        if (*aug == 'R') enc = *p++;
+        else if (*aug == 'L') p++;
+        else if (*aug == 'P') { int e = *p++ & 15; p += e == 0 || e == 4 || e == 12 ? 8 : e == 2 || e == 10 ? 2 : 4; }
+        else if (*aug != 'S' && *aug != 'B') return -1;
+    }
+    return enc;
+}
+
+static void eh_index(Link *L) { /* .eh_frame_hdr: the functions by address */
+    char *p = L->s[S_EHFRAME].p;
+    uint64_t at = 0, base = L->addr[S_EHFRAME], hdr = L->addr[S_EHHDR];
+    EhEntry *e = room((size_t)L->nfde * sizeof *e);
+    int n = 0;
+    uint32_t len, id;
+    int32_t w;
+    for (;; at += 4 + len) {
+        int enc;
+        uint64_t pc;
+        memcpy(&len, p + at, 4);
+        if (!len) break;
+        memcpy(&id, p + at + 4, 4);
+        if (!id) continue;
+        enc = cie_encoding((unsigned char *)p + at + 4 - id + 8);
+        if (enc == 0x1b) { memcpy(&w, p + at + 8, 4); pc = base + at + 8 + (uint64_t)(int64_t)w; }
+        else if (enc == 0x1c) { memcpy(&pc, p + at + 8, 8); pc += base + at + 8; }
+        else fail(".eh_frame has addresses of an unknown kind (%d)", enc);
+        e[n].pc = (int32_t)(pc - hdr); e[n++].fde = (int32_t)(base + at - hdr);
+    }
+    qsort(e, (size_t)n, sizeof *e, by_pc);
+    put(&L->s[S_EHHDR], "\1\x1b\3\x3b", 4);
+    w = (int32_t)(base - (hdr + 4)); put(&L->s[S_EHHDR], &w, 4);
+    put(&L->s[S_EHHDR], &n, 4);
+    put(&L->s[S_EHHDR], e, (size_t)n * sizeof *e);
+    free(e);
+}
 
 int link_write(Link *L, const char *out) {
     Obj *o;
@@ -508,7 +610,7 @@ int link_write(Link *L, const char *out) {
     ndyn = 1;
     for (i = 0; i < L->nsym; i++) {
         LSym *s = &L->sym[i];
-        if (s->def == U_LIB) s->lib->used = 1;
+        if (s->def == U_LIB || s->copied) s->lib->used = 1;
         if (own(s) ? !s->hidden && !s->forced && s->def != U_LINKER && (L->o.shared || L->o.exportall || s->dyn) : s->def == U_LIB || (L->o.shared && !s->hidden && s->ref)) { s->dyn = ndyn; dyn[ndyn++] = i; }
         else s->dyn = 0;
     }
@@ -543,8 +645,8 @@ int link_write(Link *L, const char *out) {
             y.info = (uint8_t)((s->weak || (!s->def && !s->strong) ? STB_WEAK_ : STB_GLOBAL_) << 4 | s->type);
             y.size = own(s) ? s->size : 0;
             put(&L->s[S_DYNSYM], &y, sizeof y);
-            if (own(s)) w = (uint16_t)s->ver;
-            else if (s->def == U_LIB && s->libver > 1 && s->lib->vername && s->lib->vername[s->libver]) { int *q = &s->lib->verout[s->libver]; if (!*q) *q = verno++; w = (uint16_t)*q; }
+            if (own(s) && !s->copied) w = (uint16_t)s->ver;
+            else if ((s->def == U_LIB || s->copied) && s->libver > 1 && s->lib->vername && s->lib->vername[s->libver]) { int *q = &s->lib->verout[s->libver]; if (!*q) *q = verno++; w = (uint16_t)*q; }
             put(vs, &w, 2);
         }
     }
@@ -602,8 +704,10 @@ int link_write(Link *L, const char *out) {
     put(&L->s[S_GOT], NULL, L->size[S_GOT]);
     L->align[S_DYNSYM] = L->align[S_RELA] = L->align[S_DYNAMIC] = L->align[S_GOT] = L->align[S_HASH] = L->align[S_VERDEF] = L->align[S_VERNEED] = L->align[S_VERSYM] = 8;
     if (L->align[S_PLT] < 16) L->align[S_PLT] = 16;
+    if (L->nfde) { put(&L->s[S_EHFRAME], NULL, 4); L->size[S_EHFRAME] += 4; L->size[S_EHHDR] = 12 + 8 * (uint64_t)L->nfde; L->align[S_EHHDR] = 4; }
+    else L->size[S_EHFRAME] = L->s[S_EHFRAME].n = 0;
     /* addresses */
-    at = sizeof(EHdr) + 9 * sizeof(EPhdr);
+    at = sizeof(EHdr) + 10 * sizeof(EPhdr);
     for (i = 0; i <= S_BSS; i++) {
         if (i == S_INIT || i == S_TDATA) at = up(at, 4096);
         if (i == S_DATA) { at = up(at, 4096); }
@@ -658,6 +762,7 @@ int link_write(Link *L, const char *out) {
         else if (L->o.shared) rela(L, L->addr[S_GOT] + a, 0, RTPOFF64, w);
         else got_put(L, a, w - tpoff);
     }
+    for (i = 0; i < L->nsym; i++) if (L->sym[i].copied == 1) rela(L, value(L, &L->sym[i]), (uint64_t)L->sym[i].dyn, RCOPY, 0);
     if (L->gotld) rela(L, L->addr[S_GOT] + (uint64_t)L->gotld - 1, 0, RDTPMOD64, 0);
     /* the relocations of the files */
     while (next_rels(L, &x)) for (j = 0; j < x.n; j++) {
@@ -694,6 +799,7 @@ int link_write(Link *L, const char *out) {
         if ((int64_t)w != n) fail("%s: '%s' is too far away", x.o->name, t.s ? t.s->name : "a local symbol");
         memcpy(p, &n, 4);
     }
+    if (L->nfde) eh_index(L);
     if (L->s[S_RELA].n > L->size[S_RELA]) fail("internal error: %d relocations for %d", (int)(L->s[S_RELA].n / sizeof(ERela)), L->nrela);
     { /* those to the file itself come first; the rest of the room stays empty */
         size_t n = L->s[S_RELA].n / sizeof(ERela), c = 0;
@@ -748,7 +854,7 @@ int link_write(Link *L, const char *out) {
     put(&file, NULL, filesz);
     for (i = 0; i <= S_DATA; i++) if (desc[i].type != SHT_NOBITS_ && L->s[i].n) memcpy(file.p + L->addr[i], L->s[i].p, L->s[i].n < L->size[i] ? L->s[i].n : L->size[i]);
     {
-        EPhdr ph[9];
+        EPhdr ph[10];
         EHdr h;
         EShdr sh[S_COUNT + 1];
         int n = 0, first = L->align[S_SYMTAB];
@@ -758,12 +864,13 @@ int link_write(Link *L, const char *out) {
 #define PH(t, fl, from, fs, ms, al) do { ph[n].type = (uint32_t)(t); ph[n].flags = (uint32_t)(fl); ph[n].offset = ph[n].vaddr = ph[n].paddr = (from); ph[n].filesz = (fs); ph[n].memsz = (ms); ph[n].align = (uint64_t)(al); n++; } while (0)
         if (!L->o.shared) PH(6, 4, sizeof h, sizeof ph, sizeof ph, 8); /* tells the dynamic linker where the program is */
         if (!L->o.shared) PH(3, 4, L->addr[S_INTERP], L->size[S_INTERP], L->size[S_INTERP], 1);
-        PH(1, 4, 0, L->addr[S_RODATA] + L->size[S_RODATA], L->addr[S_RODATA] + L->size[S_RODATA], 4096);
+        PH(1, 4, 0, L->addr[S_EHHDR] + L->size[S_EHHDR], L->addr[S_EHHDR] + L->size[S_EHHDR], 4096);
         if (L->addr[S_FINI] + L->size[S_FINI] > L->addr[S_INIT]) PH(1, 5, L->addr[S_INIT], L->addr[S_FINI] + L->size[S_FINI] - L->addr[S_INIT], L->addr[S_FINI] + L->size[S_FINI] - L->addr[S_INIT], 4096);
         PH(1, 6, L->addr[S_TDATA], filesz - L->addr[S_TDATA], L->addr[S_BSS] + L->size[S_BSS] - L->addr[S_TDATA], 4096);
         PH(2, 6, L->addr[S_DYNAMIC], L->size[S_DYNAMIC], L->size[S_DYNAMIC], 8);
         if (L->tlssize) PH(7, 4, L->tls, L->size[S_TDATA], L->tlssize, L->tlsalign);
         PH(0x6474e551, 6, 0, 0, 0, 16);
+        if (L->nfde) PH(0x6474e550, 4, L->addr[S_EHHDR], L->size[S_EHHDR], L->size[S_EHHDR], 4);
         PH(0x6474e552, 4, L->addr[S_TDATA], relro_end - L->addr[S_TDATA], up(relro_end, 4096) - L->addr[S_TDATA], 1);
         for (i = 0; i < S_COUNT; i++) {
             EShdr *s = &sh[i + 1];

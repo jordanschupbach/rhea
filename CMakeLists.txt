@@ -34,14 +34,14 @@ endif()
 
 # The built-in functions, as text in a header.
 set(gen ${CMAKE_BINARY_DIR}/gen)
-set(texts ${CMAKE_SOURCE_DIR}/src/cc/prelude.cl ${CMAKE_SOURCE_DIR}/src/cc/macros.cl)
+set(texts ${CMAKE_SOURCE_DIR}/src/cc/prelude.cl ${CMAKE_SOURCE_DIR}/src/cc/image.cl ${CMAKE_SOURCE_DIR}/src/cc/group.cl ${CMAKE_SOURCE_DIR}/src/cc/macros.cl ${CMAKE_SOURCE_DIR}/src/cc/host_lib.c)
 add_custom_command(OUTPUT ${gen}/cl_text.h
   COMMAND ${CMAKE_COMMAND} -DOUT=${gen}/cl_text.h "-DFILES=${texts}" -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
   DEPENDS ${texts} cmake/embed.cmake VERBATIM)
 add_custom_target(cl_text DEPENDS ${gen}/cl_text.h)
 
 # The compiler, for OpenCL C.
-file(GLOB cc_parts CONFIGURE_DEPENDS src/cc/*.c src/cc/*.h)
+file(GLOB cc_parts CONFIGURE_DEPENDS src/cc/*.c src/cc/*.h src/cc/cxx/*)
 add_library(rhcc OBJECT src/cc/cc.c)
 target_include_directories(rhcc PRIVATE ${gen})
 add_dependencies(rhcc cl_text)
@@ -58,13 +58,44 @@ foreach(what INCLUDE LIBRARY LINKER)
   set(RHEA_DEFAULT_${what} "$ENV{RCC_${from}}" CACHE STRING "The default of RHEA_${from}")
   set_property(SOURCE src/driver/host.c APPEND PROPERTY COMPILE_DEFINITIONS "RHEA_DEFAULT_${what}=\"${RHEA_DEFAULT_${what}}\"")
 endforeach()
+# The helper functions of GCC, which object files and libraries made by it may call.
+find_program(RHEA_GCC NAMES gcc cc)
+if(RHEA_GCC)
+  execute_process(COMMAND ${RHEA_GCC} -print-libgcc-file-name OUTPUT_VARIABLE libgcc OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  get_filename_component(libgcc "${libgcc}" DIRECTORY)
+  if(IS_DIRECTORY "${libgcc}")
+    set_property(SOURCE src/driver/host.c APPEND PROPERTY COMPILE_DEFINITIONS "RHEA_LIBGCC=\"${libgcc}\"")
+  endif()
+endif()
+# And the headers and the library of C++.
+find_program(RHEA_GXX NAMES g++ c++)
+set(cxx_dirs "")
+set(cxx_libs "")
+if(RHEA_GXX)
+  file(WRITE ${CMAKE_BINARY_DIR}/empty.cc "")
+  execute_process(COMMAND ${RHEA_GXX} -E -v ${CMAKE_BINARY_DIR}/empty.cc OUTPUT_QUIET ERROR_VARIABLE said)
+  string(REGEX MATCHALL "\n [^\n]*c\\+\\+[^\n]*" found "${said}")
+  foreach(d IN LISTS found)
+    string(STRIP "${d}" d)
+    if(IS_DIRECTORY "${d}")
+      get_filename_component(d "${d}" REALPATH)
+      string(APPEND cxx_dirs "${d}:")
+    endif()
+  endforeach()
+  execute_process(COMMAND ${RHEA_GXX} -print-file-name=libstdc++.so OUTPUT_VARIABLE cxx_libs OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  get_filename_component(cxx_libs "${cxx_libs}" DIRECTORY)
+endif()
+set(RHEA_DEFAULT_CXX_INCLUDE "${cxx_dirs}" CACHE STRING "The default of RHEA_CXX_INCLUDE_PATH")
+set_property(SOURCE src/driver/host.c APPEND PROPERTY COMPILE_DEFINITIONS "RHEA_DEFAULT_CXX_INCLUDE=\"${RHEA_DEFAULT_CXX_INCLUDE}\"" "RHEA_CXXLIB=\"${cxx_libs}\"")
 target_link_libraries(rhea PRIVATE m)
+# rhea++ is the same command, for C++: it also links the C++ library.
+add_custom_command(TARGET rhea POST_BUILD COMMAND ${CMAKE_COMMAND} -E create_symlink rhea rhea++ WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
 # The OpenCL library, for direct linking or behind an ICD loader.
 file(GLOB cl_parts CONFIGURE_DEPENDS src/cl/*.c src/cl/*.h)
-add_library(OpenCL SHARED src/cl/opencl.c third_party/revise/rcc.c $<TARGET_OBJECTS:rhcc>)
+add_library(OpenCL SHARED src/cl/opencl.c $<TARGET_OBJECTS:rhcc>)
 set_target_properties(OpenCL PROPERTIES VERSION 1.0.0 SOVERSION 1)
-target_include_directories(OpenCL PRIVATE src/cc third_party/revise ${OPENCL_HEADERS} ${VULKAN_HEADERS})
+target_include_directories(OpenCL PRIVATE src/cc ${OPENCL_HEADERS} ${VULKAN_HEADERS})
 target_link_libraries(OpenCL PRIVATE m dl pthread)
 # Its functions have versions. rcc cannot write those, but our own linker can: it links the library again.
 if(NOT RHEA_WITH_RCC)
@@ -78,7 +109,6 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_SYSTEM_NAME STREQ
 endif()
 set_property(TARGET OpenCL APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURCE_DIR}/src/cl/opencl.map)
 set_property(SOURCE src/cl/opencl.c APPEND PROPERTY OBJECT_DEPENDS "${cl_parts};${CMAKE_SOURCE_DIR}/src/cc/rhcc.h")
-set_property(SOURCE third_party/revise/rcc.c PROPERTY COMPILE_OPTIONS -w)
 set_property(SOURCE src/cl/opencl.c PROPERTY COMPILE_OPTIONS -Wno-unused-parameter)
 
 enable_testing()
@@ -89,4 +119,5 @@ include(tests/tests.cmake)
 set(CMAKE_INSTALL_LIBDIR lib CACHE PATH "Where libraries go") # CMake cannot guess it with rcc
 include(GNUInstallDirs)
 install(TARGETS OpenCL rhea)
+install(PROGRAMS ${CMAKE_BINARY_DIR}/rhea++ DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(CODE "file(WRITE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/etc/OpenCL/vendors/rhea.icd\" \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/libOpenCL.so.1\\n\")")

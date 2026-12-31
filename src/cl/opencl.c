@@ -6,6 +6,8 @@
 #include "kernel.c"
 #include "printf.c"
 #include "queue.c"
+#include "image.c"
+#include "svm.c"
 #include "cpu.c"
 #include "cuda.c"
 #include "vulkan.c"

@@ -31,29 +31,33 @@ static void platform_exit(void) { /* devices that no context ever used are still
 
 static void platform_init_(void) {
     const char *want = getenv("RHEA_DEVICES"); /* "cpu", "gpu" or both: "cpu,gpu" */
+    const char *none = getenv("RHEA_NO_DOUBLE"); /* 1: as if the devices had no double, for tests */
     platform.dispatch = &dispatch;
     if (!want || strstr(want, "gpu")) ndevices += (cl_uint)gpu_probe(devices, MAXDEV - 1);
     if (!want || strstr(want, "cpu") || !ndevices) {
         cl_device_id d = calloc(1, sizeof *d);
         if (d && cpu_probe(d)) devices[ndevices++] = d; else free(d);
     }
-    { cl_uint i; for (i = 0; i < ndevices; i++) { devices[i]->dispatch = &dispatch; devices[i]->index = (int)i; } }
+    { cl_uint i; for (i = 0; i < ndevices; i++) { devices[i]->dispatch = &dispatch; devices[i]->index = (int)i; if (none && *none == '1') devices[i]->nodouble = 1; } }
     atexit(platform_exit); /* after the drivers are loaded, so that it runs before what they do at the end */
 }
 static void platform_init(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, platform_init_); }
 
-static const char extensions[] = "cl_khr_icd cl_khr_byte_addressable_store cl_khr_global_int32_base_atomics cl_khr_global_int32_extended_atomics "
-    "cl_khr_local_int32_base_atomics cl_khr_local_int32_extended_atomics cl_khr_int64_base_atomics cl_khr_int64_extended_atomics cl_khr_fp64 cl_khr_extended_versioning";
+#define EXTENSIONS "cl_khr_icd cl_khr_byte_addressable_store cl_khr_global_int32_base_atomics cl_khr_global_int32_extended_atomics "\
+    "cl_khr_local_int32_base_atomics cl_khr_local_int32_extended_atomics cl_khr_int64_base_atomics cl_khr_int64_extended_atomics cl_khr_il_program cl_khr_extended_versioning "\
+    "cl_khr_3d_image_writes cl_khr_depth_images cl_khr_image2d_from_buffer"
+static const char extensions[] = EXTENSIONS " cl_khr_fp64", extensions_nodouble[] = EXTENSIONS;
 static const char *const extnames[] = {"cl_khr_icd", "cl_khr_byte_addressable_store", "cl_khr_global_int32_base_atomics", "cl_khr_global_int32_extended_atomics",
-    "cl_khr_local_int32_base_atomics", "cl_khr_local_int32_extended_atomics", "cl_khr_int64_base_atomics", "cl_khr_int64_extended_atomics", "cl_khr_fp64", "cl_khr_extended_versioning"};
+    "cl_khr_local_int32_base_atomics", "cl_khr_local_int32_extended_atomics", "cl_khr_int64_base_atomics", "cl_khr_int64_extended_atomics", "cl_khr_il_program", "cl_khr_extended_versioning",
+    "cl_khr_3d_image_writes", "cl_khr_depth_images", "cl_khr_image2d_from_buffer", "cl_khr_fp64" /* the last one */ /* not cl_khr_subgroups: it asks for independent forward progress, the feature of 3.0 does not */};
 #define NEXT (sizeof extnames / sizeof *extnames)
 
-static cl_int info_exts(size_t cap, void *out, size_t *ret) {
+static cl_int info_exts(cl_device_id d, size_t cap, void *out, size_t *ret) {
     cl_name_version v[NEXT];
     size_t i;
     memset(v, 0, sizeof v);
     for (i = 0; i < NEXT; i++) { v[i].version = CL_MAKE_VERSION(1, 0, 0); strcpy(v[i].name, extnames[i]); }
-    return info(v, sizeof v, cap, out, ret);
+    return info(v, sizeof v - (d && d->nodouble ? sizeof *v : 0), cap, out, ret);
 }
 
 API(cl_int, clGetPlatformIDs, (cl_uint n, cl_platform_id *out, cl_uint *num)) {
@@ -74,9 +78,14 @@ API(cl_int, clGetPlatformInfo, (cl_platform_id p, cl_platform_info what, size_t 
     case CL_PLATFORM_NUMERIC_VERSION: INFO(cl_version, CL_MAKE_VERSION(3, 0, 0));
     case CL_PLATFORM_NAME: INFOS("rhea");
     case CL_PLATFORM_VENDOR: INFOS("rhea");
-    case CL_PLATFORM_EXTENSIONS: INFOS(extensions);
-    case CL_PLATFORM_EXTENSIONS_WITH_VERSION: return info_exts(cap, out, ret);
-    case CL_PLATFORM_HOST_TIMER_RESOLUTION: INFO(cl_ulong, 0);
+    case CL_PLATFORM_EXTENSIONS: case CL_PLATFORM_EXTENSIONS_WITH_VERSION: { /* what all devices have */
+        cl_device_id d = NULL;
+        cl_uint i;
+        for (i = 0; i < ndevices; i++) if (devices[i]->nodouble) d = devices[i];
+        if (what == CL_PLATFORM_EXTENSIONS) INFOS(d ? extensions_nodouble : extensions);
+        return info_exts(d, cap, out, ret);
+    }
+    case CL_PLATFORM_HOST_TIMER_RESOLUTION: INFO(cl_ulong, 1);
     case CL_PLATFORM_ICD_SUFFIX_KHR: INFOS("RHEA");
     }
     return CL_INVALID_VALUE;
@@ -95,6 +104,7 @@ API(cl_int, clGetDeviceIDs, (cl_platform_id p, cl_device_type type, cl_uint n, c
     return k ? CL_SUCCESS : CL_DEVICE_NOT_FOUND;
 }
 
+#define ATOMICS (CL_DEVICE_ATOMIC_ORDER_RELAXED | CL_DEVICE_ATOMIC_ORDER_ACQ_REL | CL_DEVICE_ATOMIC_ORDER_SEQ_CST | CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP | CL_DEVICE_ATOMIC_SCOPE_DEVICE)
 API(cl_int, clGetDeviceInfo, (cl_device_id d, cl_device_info what, size_t cap, void *out, size_t *ret)) {
     if (!isdev(d)) return CL_INVALID_DEVICE;
     switch (what) {
@@ -106,33 +116,45 @@ API(cl_int, clGetDeviceInfo, (cl_device_id d, cl_device_info what, size_t cap, v
     case CL_DEVICE_MAX_WORK_GROUP_SIZE: INFO(size_t, d->maxgroup);
     case CL_DEVICE_PREFERRED_WORK_GROUP_SIZE_MULTIPLE: INFO(size_t, d->host ? (d->simd && !d->single ? (size_t)d->simd : 1) : d->wave);
     case CL_DEVICE_PREFERRED_VECTOR_WIDTH_CHAR: case CL_DEVICE_PREFERRED_VECTOR_WIDTH_SHORT: case CL_DEVICE_PREFERRED_VECTOR_WIDTH_INT:
-    case CL_DEVICE_PREFERRED_VECTOR_WIDTH_LONG: case CL_DEVICE_PREFERRED_VECTOR_WIDTH_FLOAT: case CL_DEVICE_PREFERRED_VECTOR_WIDTH_DOUBLE:
+    case CL_DEVICE_PREFERRED_VECTOR_WIDTH_LONG: case CL_DEVICE_PREFERRED_VECTOR_WIDTH_FLOAT:
     case CL_DEVICE_NATIVE_VECTOR_WIDTH_CHAR: case CL_DEVICE_NATIVE_VECTOR_WIDTH_SHORT: case CL_DEVICE_NATIVE_VECTOR_WIDTH_INT:
-    case CL_DEVICE_NATIVE_VECTOR_WIDTH_LONG: case CL_DEVICE_NATIVE_VECTOR_WIDTH_FLOAT: case CL_DEVICE_NATIVE_VECTOR_WIDTH_DOUBLE: INFO(cl_uint, 1);
+    case CL_DEVICE_NATIVE_VECTOR_WIDTH_LONG: case CL_DEVICE_NATIVE_VECTOR_WIDTH_FLOAT: INFO(cl_uint, 1);
+    case CL_DEVICE_PREFERRED_VECTOR_WIDTH_DOUBLE: case CL_DEVICE_NATIVE_VECTOR_WIDTH_DOUBLE: INFO(cl_uint, d->nodouble ? 0 : 1);
     case CL_DEVICE_PREFERRED_VECTOR_WIDTH_HALF: case CL_DEVICE_NATIVE_VECTOR_WIDTH_HALF: INFO(cl_uint, 0);
     case CL_DEVICE_MAX_CLOCK_FREQUENCY: INFO(cl_uint, d->mhz);
     case CL_DEVICE_ADDRESS_BITS: INFO(cl_uint, 64);
     case CL_DEVICE_MAX_MEM_ALLOC_SIZE: INFO(cl_ulong, d->maxalloc);
-    case CL_DEVICE_IMAGE_SUPPORT: INFO(cl_bool, CL_FALSE);
-    case CL_DEVICE_MAX_READ_IMAGE_ARGS: case CL_DEVICE_MAX_WRITE_IMAGE_ARGS: case CL_DEVICE_MAX_READ_WRITE_IMAGE_ARGS: case CL_DEVICE_MAX_SAMPLERS:
-    case CL_DEVICE_IMAGE_PITCH_ALIGNMENT: case CL_DEVICE_IMAGE_BASE_ADDRESS_ALIGNMENT: case CL_DEVICE_MAX_PIPE_ARGS:
+    case CL_DEVICE_IMAGE_SUPPORT: INFO(cl_bool, CL_TRUE);
+    case CL_DEVICE_MAX_READ_IMAGE_ARGS: INFO(cl_uint, 128);
+    case CL_DEVICE_MAX_WRITE_IMAGE_ARGS: case CL_DEVICE_MAX_READ_WRITE_IMAGE_ARGS: INFO(cl_uint, 64);
+    case CL_DEVICE_MAX_SAMPLERS: INFO(cl_uint, 16);
+    case CL_DEVICE_IMAGE_PITCH_ALIGNMENT: case CL_DEVICE_IMAGE_BASE_ADDRESS_ALIGNMENT: INFO(cl_uint, 1);
+    case CL_DEVICE_IMAGE2D_MAX_WIDTH: case CL_DEVICE_IMAGE2D_MAX_HEIGHT: INFO(size_t, IMG_W2);
+    case CL_DEVICE_IMAGE3D_MAX_WIDTH: case CL_DEVICE_IMAGE3D_MAX_HEIGHT: case CL_DEVICE_IMAGE3D_MAX_DEPTH: INFO(size_t, IMG_W3);
+    case CL_DEVICE_IMAGE_MAX_BUFFER_SIZE: INFO(size_t, IMG_BUFFER(d));
+    case CL_DEVICE_IMAGE_MAX_ARRAY_SIZE: INFO(size_t, IMG_N);
+    case CL_DEVICE_MAX_PIPE_ARGS:
     case CL_DEVICE_PIPE_MAX_ACTIVE_RESERVATIONS: case CL_DEVICE_PIPE_MAX_PACKET_SIZE: case CL_DEVICE_QUEUE_ON_DEVICE_PREFERRED_SIZE:
-    case CL_DEVICE_QUEUE_ON_DEVICE_MAX_SIZE: case CL_DEVICE_MAX_ON_DEVICE_QUEUES: case CL_DEVICE_MAX_ON_DEVICE_EVENTS: case CL_DEVICE_MAX_NUM_SUB_GROUPS: INFO(cl_uint, 0);
-    case CL_DEVICE_IMAGE2D_MAX_WIDTH: case CL_DEVICE_IMAGE2D_MAX_HEIGHT: case CL_DEVICE_IMAGE3D_MAX_WIDTH: case CL_DEVICE_IMAGE3D_MAX_HEIGHT: case CL_DEVICE_IMAGE3D_MAX_DEPTH:
-    case CL_DEVICE_IMAGE_MAX_BUFFER_SIZE: case CL_DEVICE_IMAGE_MAX_ARRAY_SIZE: case CL_DEVICE_MAX_GLOBAL_VARIABLE_SIZE: case CL_DEVICE_GLOBAL_VARIABLE_PREFERRED_TOTAL_SIZE: INFO(size_t, 0);
-    case CL_DEVICE_IL_VERSION: INFOS("");
-    case CL_DEVICE_ILS_WITH_VERSION: case CL_DEVICE_BUILT_IN_KERNELS_WITH_VERSION: return info(NULL, 0, cap, out, ret);
+    case CL_DEVICE_QUEUE_ON_DEVICE_MAX_SIZE: case CL_DEVICE_MAX_ON_DEVICE_QUEUES: case CL_DEVICE_MAX_ON_DEVICE_EVENTS: INFO(cl_uint, 0);
+    case CL_DEVICE_MAX_NUM_SUB_GROUPS: INFO(cl_uint, 1);
+    case CL_DEVICE_MAX_GLOBAL_VARIABLE_SIZE: case CL_DEVICE_GLOBAL_VARIABLE_PREFERRED_TOTAL_SIZE: INFO(size_t, (size_t)1 << 20);
+    case CL_DEVICE_IL_VERSION: INFOS("SPIR-V_1.0 SPIR-V_1.1 SPIR-V_1.2 SPIR-V_1.3 SPIR-V_1.4");
+    case CL_DEVICE_ILS_WITH_VERSION: {
+        static const cl_name_version v[] = {{CL_MAKE_VERSION(1, 0, 0), "SPIR-V"}, {CL_MAKE_VERSION(1, 1, 0), "SPIR-V"}, {CL_MAKE_VERSION(1, 2, 0), "SPIR-V"}, {CL_MAKE_VERSION(1, 3, 0), "SPIR-V"}, {CL_MAKE_VERSION(1, 4, 0), "SPIR-V"}};
+        return info(v, sizeof v, cap, out, ret);
+    }
+    case CL_DEVICE_BUILT_IN_KERNELS_WITH_VERSION: return info(NULL, 0, cap, out, ret);
     case CL_DEVICE_MAX_PARAMETER_SIZE: INFO(size_t, MAXARGSIZE);
     case CL_DEVICE_MEM_BASE_ADDR_ALIGN: INFO(cl_uint, 1024);
     case CL_DEVICE_MIN_DATA_TYPE_ALIGN_SIZE: INFO(cl_uint, 128);
     case CL_DEVICE_SINGLE_FP_CONFIG: INFO(cl_device_fp_config, (d->flush ? 0 : CL_FP_DENORM) | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST | CL_FP_ROUND_TO_ZERO | CL_FP_ROUND_TO_INF | CL_FP_FMA | (d->loose ? 0 : CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT));
-    case CL_DEVICE_DOUBLE_FP_CONFIG: INFO(cl_device_fp_config, CL_FP_DENORM | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST | CL_FP_ROUND_TO_ZERO | CL_FP_ROUND_TO_INF | CL_FP_FMA);
+    case CL_DEVICE_DOUBLE_FP_CONFIG: INFO(cl_device_fp_config, d->nodouble ? 0 : CL_FP_DENORM | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST | CL_FP_ROUND_TO_ZERO | CL_FP_ROUND_TO_INF | CL_FP_FMA);
     case CL_DEVICE_HALF_FP_CONFIG: INFO(cl_device_fp_config, 0);
     case CL_DEVICE_GLOBAL_MEM_CACHE_TYPE: INFO(cl_device_mem_cache_type, CL_READ_WRITE_CACHE);
     case CL_DEVICE_GLOBAL_MEM_CACHELINE_SIZE: INFO(cl_uint, d->cacheline);
     case CL_DEVICE_GLOBAL_MEM_CACHE_SIZE: INFO(cl_ulong, d->cachesize);
     case CL_DEVICE_GLOBAL_MEM_SIZE: INFO(cl_ulong, d->memsize);
-    case CL_DEVICE_MAX_CONSTANT_BUFFER_SIZE: INFO(cl_ulong, d->maxalloc);
+    case CL_DEVICE_MAX_CONSTANT_BUFFER_SIZE: INFO(cl_ulong, d->maxalloc < (cl_ulong)1 << 28 ? d->maxalloc : (cl_ulong)1 << 28); /* there is no limit, but programs may use all that we say */
     case CL_DEVICE_MAX_CONSTANT_ARGS: INFO(cl_uint, 64);
     case CL_DEVICE_LOCAL_MEM_TYPE: INFO(cl_device_local_mem_type, d->localtype);
     case CL_DEVICE_LOCAL_MEM_SIZE: INFO(cl_ulong, d->localsize);
@@ -157,11 +179,14 @@ API(cl_int, clGetDeviceInfo, (cl_device_id d, cl_device_info what, size_t cap, v
         return info(v, sizeof v, cap, out, ret);
     }
     case CL_DEVICE_OPENCL_C_FEATURES: {
-        static const cl_name_version v[] = {{CL_MAKE_VERSION(3, 0, 0), "__opencl_c_fp64"}, {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_int64"}};
-        return info(v, sizeof v, cap, out, ret);
+        static const cl_name_version v[] = {{CL_MAKE_VERSION(3, 0, 0), "__opencl_c_fp64"}, {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_int64"},
+            {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_atomic_order_acq_rel"}, {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_atomic_order_seq_cst"}, {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_atomic_scope_device"},
+            {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_program_scope_global_variables"}, {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_work_group_collective_functions"}, {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_subgroups"},
+            {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_images"}, {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_3d_image_writes"}, {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_read_write_images"}};
+        return d->nodouble ? info(v + 1, sizeof v - sizeof *v, cap, out, ret) : info(v, sizeof v, cap, out, ret);
     }
-    case CL_DEVICE_EXTENSIONS: INFOS(extensions);
-    case CL_DEVICE_EXTENSIONS_WITH_VERSION: return info_exts(cap, out, ret);
+    case CL_DEVICE_EXTENSIONS: INFOS(d->nodouble ? extensions_nodouble : extensions);
+    case CL_DEVICE_EXTENSIONS_WITH_VERSION: return info_exts(d, cap, out, ret);
     case CL_DEVICE_BUILT_IN_KERNELS: INFOS("");
     case CL_DEVICE_LATEST_CONFORMANCE_VERSION_PASSED: INFOS(""); /* never tested */
     case CL_DEVICE_PRINTF_BUFFER_SIZE: INFO(size_t, (size_t)1 << 20);
@@ -171,11 +196,12 @@ API(cl_int, clGetDeviceInfo, (cl_device_id d, cl_device_info what, size_t cap, v
     case CL_DEVICE_PARTITION_AFFINITY_DOMAIN: INFO(cl_device_affinity_domain, 0);
     case CL_DEVICE_PARTITION_TYPE: INFO(cl_device_partition_property, 0);
     case CL_DEVICE_REFERENCE_COUNT: INFO(cl_uint, 1);
-    case CL_DEVICE_SVM_CAPABILITIES: INFO(cl_device_svm_capabilities, 0);
+    case CL_DEVICE_SVM_CAPABILITIES: INFO(cl_device_svm_capabilities, d->svm ? CL_DEVICE_SVM_COARSE_GRAIN_BUFFER : 0);
     case CL_DEVICE_PREFERRED_PLATFORM_ATOMIC_ALIGNMENT: case CL_DEVICE_PREFERRED_GLOBAL_ATOMIC_ALIGNMENT: case CL_DEVICE_PREFERRED_LOCAL_ATOMIC_ALIGNMENT: INFO(cl_uint, 0);
-    case CL_DEVICE_ATOMIC_MEMORY_CAPABILITIES: INFO(cl_device_atomic_capabilities, CL_DEVICE_ATOMIC_ORDER_RELAXED | CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP);
-    case CL_DEVICE_ATOMIC_FENCE_CAPABILITIES: INFO(cl_device_atomic_capabilities, CL_DEVICE_ATOMIC_ORDER_RELAXED | CL_DEVICE_ATOMIC_ORDER_ACQ_REL | CL_DEVICE_ATOMIC_SCOPE_WORK_GROUP);
-    case CL_DEVICE_SUB_GROUP_INDEPENDENT_FORWARD_PROGRESS: case CL_DEVICE_NON_UNIFORM_WORK_GROUP_SUPPORT: case CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT:
+    case CL_DEVICE_ATOMIC_MEMORY_CAPABILITIES: INFO(cl_device_atomic_capabilities, ATOMICS);
+    case CL_DEVICE_ATOMIC_FENCE_CAPABILITIES: INFO(cl_device_atomic_capabilities, ATOMICS | CL_DEVICE_ATOMIC_SCOPE_WORK_ITEM);
+    case CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT: INFO(cl_bool, CL_TRUE);
+    case CL_DEVICE_SUB_GROUP_INDEPENDENT_FORWARD_PROGRESS: case CL_DEVICE_NON_UNIFORM_WORK_GROUP_SUPPORT:
     case CL_DEVICE_GENERIC_ADDRESS_SPACE_SUPPORT: case CL_DEVICE_PIPE_SUPPORT: INFO(cl_bool, CL_FALSE);
     case CL_DEVICE_DEVICE_ENQUEUE_CAPABILITIES: INFO(cl_device_device_enqueue_capabilities, 0);
     }
@@ -212,8 +238,10 @@ API(cl_context, clCreateContext, (const cl_context_properties *props, cl_uint n,
     platform_init();
     if (props) {
         for (; props[np]; np += 2) {
+            size_t j;
+            for (j = 0; j < np; j += 2) if (props[j] == props[np]) FAIL(CL_INVALID_PROPERTY);
             if (props[np] == CL_CONTEXT_PLATFORM) { if ((cl_platform_id)props[np + 1] != &platform) FAIL(CL_INVALID_PLATFORM); }
-            else if (props[np] != CL_CONTEXT_INTEROP_USER_SYNC) FAIL(CL_INVALID_PROPERTY);
+            else if (props[np] != CL_CONTEXT_INTEROP_USER_SYNC || (props[np + 1] != CL_TRUE && props[np + 1] != CL_FALSE)) FAIL(CL_INVALID_PROPERTY);
         }
         np++;
     }
@@ -236,7 +264,7 @@ API(cl_context, clCreateContextFromType, (const cl_context_properties *props, cl
     cl_device_id d[MAXDEV];
     cl_uint n = 0;
     cl_int e;
-    if (props) { size_t i; for (i = 0; props[i]; i += 2) if (props[i] == CL_CONTEXT_PLATFORM && (cl_platform_id)props[i + 1] != &platform) FAIL(CL_INVALID_PLATFORM); }
+    if (props) { size_t i, j; for (i = 0; props[i]; i += 2) for (j = 0; j < i; j += 2) if (props[j] == props[i]) FAIL(CL_INVALID_PROPERTY); for (i = 0; props[i]; i += 2) if (props[i] == CL_CONTEXT_PLATFORM && (cl_platform_id)props[i + 1] != &platform) FAIL(CL_INVALID_PLATFORM); }
     e = rhea_clGetDeviceIDs(&platform, type, MAXDEV, d, &n);
     if (e) FAIL(e);
     return rhea_clCreateContext(props, n, d, notify, user, err);

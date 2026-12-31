@@ -9,7 +9,10 @@
 #define __ENDIAN_LITTLE__ 1
 #define __kernel_exec(X, typen) __kernel __attribute__((work_group_size_hint(X, 1, 1))) __attribute__((vec_type_hint(typen)))
 #define kernel_exec(X, typen) __kernel_exec(X, typen)
+#ifndef RHEA_NO_DOUBLE
 #define cl_khr_fp64 1
+#define __opencl_c_fp64 1
+#endif
 #define cl_khr_byte_addressable_store 1
 #define cl_khr_global_int32_base_atomics 1
 #define cl_khr_global_int32_extended_atomics 1
@@ -17,8 +20,72 @@
 #define cl_khr_local_int32_extended_atomics 1
 #define cl_khr_int64_base_atomics 1
 #define cl_khr_int64_extended_atomics 1
-#define __opencl_c_fp64 1
 #define __opencl_c_int64 1
+#define __opencl_c_atomic_order_acq_rel 1
+#define __opencl_c_atomic_order_seq_cst 1
+#define __opencl_c_atomic_scope_device 1
+#define __IMAGE_SUPPORT__ 1
+#define __opencl_c_program_scope_global_variables 1
+#define __opencl_c_work_group_collective_functions 1
+#define __opencl_c_subgroups 1
+#define get_sub_group_size() (__rh_sub_groups() + (uint)(get_local_size(0) * get_local_size(1) * get_local_size(2)))
+#define get_max_sub_group_size() (__rh_sub_groups() + (uint)(get_enqueued_local_size(0) * get_enqueued_local_size(1) * get_enqueued_local_size(2)))
+#define get_num_sub_groups() 1u
+#define get_enqueued_num_sub_groups() 1u
+#define get_sub_group_id() 0u
+#define get_sub_group_local_id() (__rh_sub_groups() + (uint)get_local_linear_id())
+#define __opencl_c_images 1
+#define __opencl_c_3d_image_writes 1
+#define __opencl_c_read_write_images 1
+#define cl_khr_3d_image_writes 1
+#define cl_khr_depth_images 1
+#define cl_khr_image2d_from_buffer 1
+#define CLK_NORMALIZED_COORDS_FALSE 0
+#define CLK_NORMALIZED_COORDS_TRUE 1
+#define CLK_ADDRESS_NONE 0
+#define CLK_ADDRESS_CLAMP_TO_EDGE 2
+#define CLK_ADDRESS_CLAMP 4
+#define CLK_ADDRESS_REPEAT 6
+#define CLK_ADDRESS_MIRRORED_REPEAT 8
+#define CLK_FILTER_NEAREST 16
+#define CLK_FILTER_LINEAR 32
+#define CLK_R 0x10B0
+#define CLK_A 0x10B1
+#define CLK_RG 0x10B2
+#define CLK_RA 0x10B3
+#define CLK_RGB 0x10B4
+#define CLK_RGBA 0x10B5
+#define CLK_BGRA 0x10B6
+#define CLK_ARGB 0x10B7
+#define CLK_INTENSITY 0x10B8
+#define CLK_LUMINANCE 0x10B9
+#define CLK_Rx 0x10BA
+#define CLK_RGx 0x10BB
+#define CLK_RGBx 0x10BC
+#define CLK_DEPTH 0x10BD
+#define CLK_DEPTH_STENCIL 0x10BE
+#define CLK_sRGB 0x10BF
+#define CLK_sRGBx 0x10C0
+#define CLK_sRGBA 0x10C1
+#define CLK_sBGRA 0x10C2
+#define CLK_ABGR 0x10C3
+#define CLK_SNORM_INT8 0x10D0
+#define CLK_SNORM_INT16 0x10D1
+#define CLK_UNORM_INT8 0x10D2
+#define CLK_UNORM_INT16 0x10D3
+#define CLK_UNORM_SHORT_565 0x10D4
+#define CLK_UNORM_SHORT_555 0x10D5
+#define CLK_UNORM_INT_101010 0x10D6
+#define CLK_SIGNED_INT8 0x10D7
+#define CLK_SIGNED_INT16 0x10D8
+#define CLK_SIGNED_INT32 0x10D9
+#define CLK_UNSIGNED_INT8 0x10DA
+#define CLK_UNSIGNED_INT16 0x10DB
+#define CLK_UNSIGNED_INT32 0x10DC
+#define CLK_HALF_FLOAT 0x10DD
+#define CLK_FLOAT 0x10DE
+#define CLK_UNORM_INT24 0x10DF
+#define CLK_UNORM_INT_101010_2 0x10E0
 #define FP_FAST_FMA 1
 #define NULL ((void *)0)
 #define true 1
@@ -52,6 +119,7 @@
 #define FLT_EPSILON 0x1.0p-23f
 #define DBL_DIG 15
 #define DBL_MANT_DIG 53
+#define DBL_RADIX 2
 #define DBL_MAX_10_EXP 308
 #define DBL_MAX_EXP 1024
 #define DBL_MIN_10_EXP (-307)

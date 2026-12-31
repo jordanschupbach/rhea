@@ -27,6 +27,7 @@ typedef struct CUstr *CUstr;
     X(cuFuncGetAttribute, "cuFuncGetAttribute", (int *, int, CUfn)) \
     X(cuMemAlloc, "cuMemAlloc_v2", (CUptr *, size_t)) \
     X(cuMemFree, "cuMemFree_v2", (CUptr)) \
+    X(cuMemAllocManaged, "cuMemAllocManaged", (CUptr *, size_t, unsigned)) \
     X(cuMemcpyHtoD, "cuMemcpyHtoD_v2", (CUptr, const void *, size_t)) \
     X(cuMemcpyDtoH, "cuMemcpyDtoH_v2", (void *, CUptr, size_t)) \
     X(cuMemcpyDtoD, "cuMemcpyDtoD_v2", (CUptr, CUptr, size_t)) \
@@ -57,9 +58,10 @@ static int cuda_error(int e) { return !e ? CL_SUCCESS : e == CUDA_OOM ? CL_MEM_O
 #define ON(d) do { int e_ = cuCtxSetCurrent(GPU(d)->ctx); if (e_) return cuda_error(e_); } while (0)
 
 static int cuda_alloc(cl_device_id d, size_t n, uint64_t *addr) { CUptr p = 0; int e; ON(d); e = cuMemAlloc(&p, n); *addr = p; return cuda_error(e); }
+static int cuda_shared(cl_device_id d, size_t n, uint64_t *addr) { CUptr p = 0; int e; ON(d); e = cuMemAllocManaged(&p, n, 1 /* for all contexts */); *addr = p; return cuda_error(e); }
 static void cuda_free(cl_device_id d, uint64_t addr) { if (!cuCtxSetCurrent(GPU(d)->ctx)) cuMemFree(addr); }
-static int cuda_write(cl_device_id d, uint64_t dst, const void *src, size_t n) { ON(d); return cuda_error(cuMemcpyHtoD(dst, src, n)); }
-static int cuda_read(cl_device_id d, void *dst, uint64_t src, size_t n) { ON(d); return cuda_error(cuMemcpyDtoH(dst, src, n)); }
+static int cuda_write(cl_device_id d, uint64_t dst, const void *src, size_t n) { if (dst == (uintptr_t)src) return CL_SUCCESS; /* shared */ ON(d); return cuda_error(cuMemcpyHtoD(dst, src, n)); }
+static int cuda_read(cl_device_id d, void *dst, uint64_t src, size_t n) { if (src == (uintptr_t)dst) return CL_SUCCESS; ON(d); return cuda_error(cuMemcpyDtoH(dst, src, n)); }
 static int cuda_copy(cl_device_id d, uint64_t dst, uint64_t src, size_t n) { ON(d); return cuda_error(cuMemcpyDtoD(dst, src, n)); }
 static int cuda_fill(cl_device_id d, uint64_t dst, const void *pat, size_t ps, size_t n) {
     size_t done = ps;
@@ -101,7 +103,7 @@ static int cuda_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *l
     if (e) p->mod = NULL;
     for (i = 0; i < m->nkernel && !e; i++) {
         char name[512];
-        snprintf(name, sizeof name, "k_%s", m->kernel[i].name);
+        snprintf(name, sizeof name, "k%d", i);
         e = cuModuleGetFunction(&p->fn[i], p->mod, name);
     }
     if (e) { text_f(log, "error: the driver rejected the code (error %d)\n%s\n", e, err); cuda_unbuild(d, &p->base); return CL_BUILD_PROGRAM_FAILURE; }
@@ -152,7 +154,7 @@ static int cuda_run(cl_device_id d, Launch *l) {
     return e ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
 }
 
-static const DevOps cuda_ops = {cuda_build, cuda_unbuild, cuda_alloc, cuda_free, cuda_write, cuda_read, cuda_copy, cuda_fill, cuda_run, NULL, cuda_maxgroup};
+static const DevOps cuda_ops = {cuda_build, cuda_unbuild, cuda_alloc, cuda_free, cuda_write, cuda_read, cuda_copy, cuda_fill, cuda_run, NULL, cuda_maxgroup, cuda_shared};
 
 static int cuda_load(void) {
     void *h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -188,7 +190,8 @@ static int cuda_probe(cl_device_id *out, int max) {
         d->sm = a[AT_CC_MAJOR] * 10 + a[AT_CC_MINOR];
         d->units = (cl_uint)a[AT_UNITS];
         d->mhz = (cl_uint)(a[AT_CLOCK] / 1000);
-        d->maxgroup = (size_t)a[AT_THREADS];
+        d->svm = 1;
+        d->maxgroup = a[AT_THREADS] < RH_GROUP_GPU ? (size_t)a[AT_THREADS] : RH_GROUP_GPU;
         for (k = 0; k < 3; k++) { d->maxitem[k] = (size_t)a[AT_BLOCK + k]; g->grid[k] = a[AT_GRID + k]; }
         d->memsize = mem;
         d->maxalloc = mem / 2;

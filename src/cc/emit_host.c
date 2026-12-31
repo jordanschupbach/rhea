@@ -25,7 +25,14 @@ typedef struct {
     int64_t *label;
     struct { int64_t at; int label; } *fix; int nfix, cfix;
     int saved[8], nsaved;
+    EhSite *site; int nsite, csite, gap; /* calls that may throw */
+    int64_t asmarea, out;      /* room for h_asm; bytes for arguments of calls, at the stack pointer */
 } HX;
+
+static void h_asm(HX *X, Asm *s, Tok *t);
+static void eh_tables(CC *C, Func *f, const EhSite *s, int ns, const int64_t *label, int64_t at, int64_t size, const int *saved, int nsaved);
+static int op_ijmp(const Func *f, const Ins *i, int *end);
+static int as_register(const char *s, int *size);
 
 static int h_flo(HX *X, int v) { return X->f->reg[v] >= F32; }
 static int h_wide(HX *X, int v) { return X->f->reg[v] == I64 || X->f->reg[v] == F64; }
@@ -127,7 +134,7 @@ static void h_make(HX *X, Ins *p, int r) { /* a constant or an address, in a gen
     HM m;
     switch (p->op) {
     case I_ICONST: h_movi(X, r, p->ty == I64 ? p->u.i : (int64_t)(uint32_t)p->u.i); return;
-    case I_SLOT: h_rm(X, 1, 0x8d, r, hm(BP, X->slot[p->u.i])); return;
+    case I_SLOT: h_rm(X, 1, 0x8d, r, hm(BP, X->slot[p->u.i] + p->sub * 16)); return;
     case I_FRAME: h_rm(X, 1, 0x8d, r, hm(BP, p->u.i >= FRAME_ARGS ? 16 + p->u.i - FRAME_ARGS : X->save + p->u.i)); return;
     }
     {
@@ -183,7 +190,7 @@ static HM h_mem(HX *X, Ins *i) {
     Ins *p = h_def(X, i->a);
     HM m = hm(-1, i->u.i);
     if (i->c) { m.idx = h_ri(X, i->c, CX); m.scale = i->sub; }
-    if (p && p->op == I_SLOT) { m.base = BP; m.disp += X->slot[p->u.i]; }
+    if (p && p->op == I_SLOT) { m.base = BP; m.disp += X->slot[p->u.i] + p->sub * 16; }
     else if (p && p->op == I_FRAME) { m.base = BP; m.disp += p->u.i >= FRAME_ARGS ? 16 + p->u.i - FRAME_ARGS : X->save + p->u.i; }
     else if (p && p->op == I_GLOBAL && !i->c && h_local(X->C, &X->C->glob[p->u.i]) && !(X->C->glob[p->u.i].fn && X->C->glob[p->u.i].fn->istls)) m.glob = (int)p->u.i + 1;
     else m.base = h_ri(X, i->a, R11);
@@ -198,6 +205,7 @@ static int h_uses(Func *f, Ins *i, int **u) { /* the operands */
     switch (i->op) {
     case I_DEAD: case I_LABEL: case I_JMP: case I_ENTRY: case I_TRAP: return 0;
     case I_RET: for (j = 0; j < f->nret; j++) u[n++] = &f->ret[j].r; return n;
+    case I_ASM: { Asm *s = f->as[i->u.i]; for (j = 0; j < s->nop; j++) { AsmOp *o = &s->op[j]; if (o->kind == 'i' || o->kind == 'M') continue; if (!o->out || o->kind == 'm') u[n++] = &o->r; else if (o->in) u[n++] = &o->in; } return n; }
     case I_CALL: k = &f->call[i->u.i]; for (j = 0; j < k->narg; j++) u[n++] = &k->arg[j].r; if (k->fn) u[n++] = &k->fn; return n;
     }
     if (i->a) u[n++] = &i->a;
@@ -208,12 +216,13 @@ static int h_uses(Func *f, Ins *i, int **u) { /* the operands */
 static int h_defs(Func *f, Ins *i, int *d) {
     int n = 0, j;
     if (i->op == I_DEAD) return 0;
-    if (i->op == I_ENTRY) { for (j = 0; j < f->call[0].narg; j++) d[n++] = f->call[0].arg[j].r; return n; }
-    if (i->op == I_CALL) { Call *k = &f->call[i->u.i]; for (j = 0; j < k->nres; j++) d[n++] = k->res[j].r; return n; }
+    if (i->op == I_ENTRY) { for (j = 0; j < f->call[0].narg; j++) if (f->call[0].arg[j].ty != V128) d[n++] = f->call[0].arg[j].r; return n; }
+    if (i->op == I_CALL) { Call *k = &f->call[i->u.i]; for (j = 0; j < k->nres; j++) if (k->res[j].ty != V128) d[n++] = k->res[j].r; return n; }
+    if (i->op == I_ASM) { Asm *s = f->as[i->u.i]; for (j = 0; j < s->nout; j++) if (s->op[j].kind == 'r' || s->op[j].kind == 'x') d[n++] = s->op[j].r; return n; }
     if (i->d) d[n++] = i->d;
     return n;
 }
-static int h_ends(int op) { return op == I_JMP || op == I_BR || op == I_BRZ || op == I_RET || op == I_TRAP; }
+static int h_ends(int op) { return op == I_JMP || op == I_BR || op == I_BRZ || op == I_RET || op == I_TRAP || op == I_IJMP || op == I_EDGE; }
 
 /* Has v still the value at instruction i that it had at k? */
 static int h_same(HX *X, int v, int k, int i) {
@@ -224,6 +233,7 @@ static int h_same(HX *X, int v, int k, int i) {
         int j;
         if (p->op == I_LABEL || p->op == I_ENTRY) return 0;
         if (p->op == I_CALL) { for (j = 0; j < X->f->call[p->u.i].nres; j++) if (X->f->call[p->u.i].res[j].r == v) return 0; }
+        else if (p->op == I_ASM) return 0;
         else if (p->op != I_DEAD && p->d == v) return 0;
     }
     return 1;
@@ -252,7 +262,7 @@ static void h_address(HX *X, int n) { /* takes additions and shifts into the add
 
 static int h_pure(Ins *i) {
     switch (i->op) {
-    case I_STORE: case I_CALL: case I_LABEL: case I_JMP: case I_BR: case I_BRZ: case I_RET: case I_ENTRY: case I_TRAP: case I_DEAD: return 0;
+    case I_STORE: case I_CALL: case I_EDGE: case I_LABEL: case I_JMP: case I_BR: case I_BRZ: case I_RET: case I_ENTRY: case I_TRAP: case I_DEAD: case I_ATOM: case I_FENCE: case I_ALLOCA: case I_SETSP: case I_X87: case I_ASM: case I_IJMP: return 0;
     case I_LOAD: return !i->vol;
     }
     return 1;
@@ -293,6 +303,7 @@ static void h_allocate(HX *X, int **u, int *d) {
     /* how deep in loops: a jump back is the end of one */
     memset(depth, 0, (size_t)(f->nins + 1) * sizeof *depth);
     for (i = 0; i < f->nins; i++) if (f->ins[i].op == I_JMP || f->ins[i].op == I_BR || f->ins[i].op == I_BRZ) { j = first[of[f->ins[i].u.i]]; if (j <= i) { depth[j]++; depth[i + 1]--; } }
+    for (i = 0; i < f->nins; i++) if (f->ins[i].op == I_IJMP) for (n = op_ijmp(f, &f->ins[i], &b); n < b; n += 2) { j = first[of[f->taken[n]]]; if (j <= i) { depth[j]++; depth[i + 1]--; } }
     for (i = 1; i < f->nins; i++) depth[i] += depth[i - 1];
     in = cc_xalloc(NULL, (size_t)nb * 4 * (size_t)words * 8 + 8);
     memset(in, 0, (size_t)nb * 4 * (size_t)words * 8);
@@ -313,11 +324,12 @@ static void h_allocate(HX *X, int **u, int *d) {
             Ins *e = &f->ins[first[b + 1] - 1];
             uint64_t *o = BITS(out, b), *p = BITS(in, b);
             int s[2], ns = 0, k;
-            if (e->op == I_JMP || e->op == I_BR || e->op == I_BRZ) s[ns++] = of[e->u.i];
-            if (e->op != I_JMP && e->op != I_RET && e->op != I_TRAP && b + 1 < nb) s[ns++] = b + 1;
+            if (e->op == I_JMP || e->op == I_BR || e->op == I_BRZ || e->op == I_EDGE) s[ns++] = of[e->u.i];
+            if (e->op != I_JMP && e->op != I_RET && e->op != I_TRAP && e->op != I_IJMP && b + 1 < nb) s[ns++] = b + 1;
             for (k = 0; k < words; k++) {
                 uint64_t v = ns ? BITS(in, s[0])[k] : 0;
                 if (ns > 1) v |= BITS(in, s[1])[k];
+                if (e->op == I_IJMP) for (n = op_ijmp(f, e, &j); n < j; n += 2) v |= BITS(in, of[f->taken[n]])[k];
                 o[k] = v;
                 v = BITS(use, b)[k] | (v & ~BITS(def, b)[k]);
                 if (v != p[k]) { p[k] = v; changed = 1; }
@@ -333,9 +345,10 @@ static void h_allocate(HX *X, int **u, int *d) {
         calls[i] = n;
         if (p->op == I_CALL) {
             Call *k = &f->call[p->u.i];
-            for (j = 0; j < k->narg; j++) if (k->arg[j].at < 32) want[k->arg[j].r] = k->arg[j].at >= 16 ? k->arg[j].at - 16 : argreg[k->arg[j].at];
+            for (j = 0; j < k->narg; j++) if (k->arg[j].at < 32 && k->arg[j].ty != V128) want[k->arg[j].r] = k->arg[j].at >= 16 ? k->arg[j].at - 16 : argreg[k->arg[j].at];
             n++;
-        } else if (p->op == I_ENTRY) { for (j = 0; j < f->call[0].narg; j++) if (f->call[0].arg[j].at < 32) want[f->call[0].arg[j].r] = f->call[0].arg[j].at >= 16 ? f->call[0].arg[j].at - 16 : argreg[f->call[0].arg[j].at]; }
+        } else if (p->op == I_ASM) n++;
+        else if (p->op == I_ENTRY) { for (j = 0; j < f->call[0].narg; j++) if (f->call[0].arg[j].at < 32 && f->call[0].arg[j].ty != V128) want[f->call[0].arg[j].r] = f->call[0].arg[j].at >= 16 ? f->call[0].arg[j].at - 16 : argreg[f->call[0].arg[j].at]; }
         else if (p->op != I_DEAD && p->d && p->a && p->op != I_LOAD && f->reg[p->d] == f->reg[p->a]) { if (!hint[p->d]) hint[p->d] = p->a; if (!hint[p->a]) hint[p->a] = p->d; }
     }
     calls[f->nins] = n;
@@ -394,8 +407,15 @@ static void h_moves(HX *X, HMove *m, int n, int flo) { /* all at once */
             if (j == n) break;
         }
         if (i == n) { /* a circle: one of them waits elsewhere */
-            int t = flo ? 15 : AX, s = m[0].s;
-            if (flo) h_rr(X, 0, 0x0f28, t, s); else h_movr(X, 1, t, s);
+            int t = 15, s = m[0].s;
+            if (!flo) { /* both registers are exchanged */
+                int d = m[0].d;
+                h_rr(X, 1, 0x87, d, s);
+                m[0].s = d;
+                for (j = 1; j < n; j++) if (m[j].s == d) m[j].s = s; else if (m[j].s == s) m[j].s = d;
+                continue;
+            }
+            h_rr(X, 0, 0x0f28, t, s);
             for (j = 0; j < n; j++) if (m[j].s == s) m[j].s = t;
             continue;
         }
@@ -408,25 +428,39 @@ static const int8_t h_args[] = {DI, SI, DX, CX, R8, R9};
 static void h_call(HX *X, Call *k) {
     HMove m[2][8];
     int n[2] = {0, 0}, i, r;
+    int64_t at;
     for (i = 0; i < k->narg; i++) {
         Place *p = &k->arg[i];
         int64_t v;
+        if (p->ty == V128) { if (p->at >= 32) cc_error(X->C, NULL, "internal: a vector on the stack"); continue; }
         if (p->at < 32) { if (!X->rem[p->r] && X->loc[p->r] >= 0) { HMove *q = &m[p->ty >= F32][n[p->ty >= F32]++]; q->d = p->at >= 16 ? p->at - 16 : h_args[p->at]; q->s = X->loc[p->r]; q->w = p->ty == I64; } continue; }
         if (p->ty >= F32) { HM to = hm(SP, p->at - 32); r = h_rf(X, p->r, 15); h_op(X, p->ty == F64 ? 0xf2 : 0xf3, 0, 0x0f11, r, 0, &to, 0, 0, 0); }
         else if (h_isimm(X, p->r, &v)) { HM to = hm(SP, p->at - 32); h_op(X, 0, 1, 0xc7, 0, 0, &to, 4, 0, 0); h_d(X, v); }
         else { r = h_ri(X, p->r, AX); h_rm(X, 1, 0x89, r, hm(SP, p->at - 32)); }
     }
-    if (!k->global) h_movr(X, 1, R11, h_ri(X, k->fn, R11));
+    if (!k->global && !k->landing) h_movr(X, 1, R11, h_ri(X, k->fn, R11));
     h_moves(X, m[0], n[0], 0);
     h_moves(X, m[1], n[1], 1);
     for (i = 0; i < k->narg; i++) {
         Place *p = &k->arg[i];
-        if (p->at >= 32 || (!X->rem[p->r] && X->loc[p->r] >= 0)) continue;
-        if (p->ty >= F32) h_loadf(X, p->r, p->at - 16); else h_ri(X, p->r, h_args[p->at]);
+        if (p->ty != V128 && (p->at >= 32 || (!X->rem[p->r] && X->loc[p->r] >= 0))) continue;
+        if (p->ty == V128) h_rm(X, 0, 0x0f10, p->at - 16, hm(BP, X->slot[h_def(X, p->r)->u.i]));
+        else if (p->ty >= F32) h_loadf(X, p->r, p->at - 16); else h_ri(X, p->r, h_args[p->at]);
     }
     if (k->nfp >= 0) h_movi(X, AX, k->nfp);
+    if (k->landing) goto results;
+    at = (int64_t)X->o->text.n;
     if (k->global) { h_b(X, 0xe8); h_rel(X, k->global - 1, R_PLT32, -4); h_d(X, 0); }
     else h_rr(X, 0, 0xff, 2, R11);
+    if (X->f->lsda && k->mode == 1) {
+        EhSite *s = X->nsite ? &X->site[X->nsite - 1] : NULL;
+        if (s && !X->gap && s->pad == k->pad && s->act == k->act) s->to = (int64_t)X->o->text.n;
+        else { GROW(X->site, X->nsite, X->csite); s = &X->site[X->nsite++]; s->from = at; s->to = (int64_t)X->o->text.n; s->pad = k->pad; s->act = k->act; }
+        X->gap = 0;
+    } else if (k->mode == 2) X->gap = 1; /* a call that is in no range ends the program if it throws */
+results:
+    for (i = 0; i < 2; i++) if (k->x87[i]) { Ins *p = h_def(X, k->x87[i]); h_rm(X, 0, 0xdb, 7, hm(BP, X->slot[p->u.i] + p->sub * 16)); }
+    if (k->nres == 1 && k->res[0].ty == V128) { h_rm(X, 0, 0x0f11, 0, hm(BP, X->slot[h_def(X, k->res[0].r)->u.i])); return; }
     if (k->nres == 2 && k->res[1].at == 17) h_rr(X, 0, 0x0f28, 15, 1);
     for (i = 0; i < k->nres; i++) h_wd(X, k->res[i].r, k->res[i].at == 17 ? 15 : k->res[i].at == 16 ? 0 : k->res[i].at == 1 ? DX : AX);
 }
@@ -438,6 +472,7 @@ static void h_entry(HX *X) {
     for (i = 0; i < k->narg; i++) {
         Place *p = &k->arg[i];
         int r = p->at >= 16 ? p->at - 16 : h_args[p->at & 7];
+        if (p->ty == V128) { h_rm(X, 0, 0x0f11, r, hm(BP, X->slot[h_def(X, p->r)->u.i])); continue; }
         if (p->at >= 32 || X->loc[p->r] == NONE) continue;
         if (X->loc[p->r] == SPILLED) h_wd(X, p->r, r);
         else { HMove *q = &m[p->ty >= F32][n[p->ty >= F32]++]; q->d = X->loc[p->r]; q->s = r; q->w = p->ty == I64; }
@@ -448,7 +483,7 @@ static void h_entry(HX *X) {
         Place *p = &k->arg[i];
         HM from = hm(BP, 16 + p->at - 32);
         int r;
-        if (p->at < 32 || X->loc[p->r] == NONE) continue;
+        if (p->at < 32 || p->ty == V128 || X->loc[p->r] == NONE) continue;
         if (p->ty >= F32) { r = h_rd(X, p->r, 15); h_op(X, p->ty == F64 ? 0xf2 : 0xf3, 0, 0x0f10, r, 0, &from, 0, 0, 0); }
         else { r = h_rd(X, p->r, AX); h_rm(X, p->ty == I64, 0x8b, r, from); }
         h_wd(X, p->r, r);
@@ -640,8 +675,87 @@ static void h_convert(HX *X, Ins *i) { /* from mt to ty */
     r = h_ri(X, i->a, AX);
     d = h_rd(X, i->d, AX);
     if (from == I32 && ir_class(to) == I64) h_rr(X, 1, 0x63, d, r);
-    else h_rr(X, 0, 0x8b, d, r); /* clears or drops the upper half */
+    else if (from != I64 && from != U64) h_rr(X, 0, 0x8b, d, r); /* clears the upper half */
+    else h_movr(X, 0, d, r); /* nobody looks at it */
     h_wd(X, i->d, d);
+}
+
+static void h_atom(HX *X, Ins *i) { /* the old value of *a */
+    int sz = ir_size(i->mt), w = sz == 8, by = sz == 1, pfx = sz == 2 ? 0x66 : 0, a, b;
+    HM m;
+    size_t loop;
+    a = h_ri(X, i->a, R11);
+    m = hm(a, 0);
+    switch (i->sub) {
+    case AT_ADD: case AT_SUB: case AT_XCHG:
+        h_movr(X, w, AX, h_ri(X, i->b, AX));
+        if (i->sub == AT_SUB) h_rr(X, w, 0xf7, 3, AX);
+        if (i->sub != AT_XCHG) h_b(X, 0xf0);
+        h_op(X, pfx, w, i->sub == AT_XCHG ? 0x86 | !by : 0x0fc0 | !by, AX, 0, &m, 0, by, 0);
+        break;
+    case AT_CAS:
+        b = h_ri(X, i->c, DX);
+        h_movr(X, w, AX, h_ri(X, i->b, AX));
+        h_b(X, 0xf0);
+        h_op(X, pfx, w, 0x0fb0 | !by, b, 0, &m, 0, by, 0);
+        break;
+    default:
+        b = h_ri(X, i->b, CX);
+        h_op(X, pfx, w, 0x8a | !by, AX, 0, &m, 0, by, 0);
+        loop = X->o->text.n;
+        h_movr(X, 1, DX, AX);
+        h_rr(X, w, i->sub == AT_AND || i->sub == AT_NAND ? 0x23 : i->sub == AT_OR ? 0x0b : 0x33, DX, b);
+        if (i->sub == AT_NAND) h_rr(X, w, 0xf7, 2, DX);
+        h_b(X, 0xf0);
+        h_op(X, pfx, w, 0x0fb0 | !by, DX, 0, &m, 0, by, 0);
+        h_b(X, 0x75); h_b(X, (int)(loop - X->o->text.n - 1));
+    }
+    if (sz < 4) h_op(X, 0, 0, i->mt == I8 ? 0x0fbe : i->mt == U8 ? 0x0fb6 : i->mt == I16 ? 0x0fbf : 0x0fb7, AX, AX, NULL, 0, by, 0);
+    h_wd(X, i->d, AX);
+}
+
+static HM h_at(HX *X, int v, int scratch) { /* the memory at address v */
+    Ins *p = h_def(X, v);
+    HM m;
+    if (p && p->op == I_SLOT) return hm(BP, X->slot[p->u.i] + p->sub * 16);
+    if (p && p->op == I_GLOBAL && !X->C->glob[p->u.i].fn) { m = hm(-1, 0); m.glob = (int)p->u.i + 1; return m; }
+    return hm(h_ri(X, v, scratch), 0);
+}
+static void h_x87(HX *X, Ins *i) { /* a, b and c are addresses; the memory at the stack pointer is free */
+    HM top = hm(SP, 0);
+    int d, op = i->sub;
+    if (op == I_CVT && i->ty == F80) { /* a number in a register */
+        if (i->mt >= F32) { h_op(X, i->mt == F64 ? 0xf2 : 0xf3, 0, 0x0f11, h_rf(X, i->a, 15), 0, &top, 0, 0, 0); h_rm(X, 0, i->mt == F64 ? 0xdd : 0xd9, 0, top); }
+        else { h_rm(X, i->mt == I64, 0x89, h_ri(X, i->a, AX), top); h_rm(X, 0, i->mt == I64 ? 0xdf : 0xdb, i->mt == I64 ? 5 : 0, top); }
+        h_rm(X, 0, 0xdb, 7, h_at(X, i->c, AX));
+        return;
+    }
+    if (op == I_CVT) {
+        h_rm(X, 0, 0xdb, 5, h_at(X, i->a, AX));
+        if (i->ty >= F32) { h_rm(X, 0, i->ty == F64 ? 0xdd : 0xd9, 3, top); d = h_rd(X, i->d, 15); h_op(X, i->ty == F64 ? 0xf2 : 0xf3, 0, 0x0f10, d, 0, &top, 0, 0, 0); }
+        else { h_rm(X, 0, i->ty == I64 ? 0xdd : 0xdb, 1, top); d = h_rd(X, i->d, AX); h_rm(X, i->ty == I64, 0x8b, d, top); }
+        h_wd(X, i->d, d);
+        return;
+    }
+    if (ISCMP(op)) {
+        static const uint8_t cc[] = {4, 5, 7, 3, 7, 3};
+        int a = i->a, b = i->b;
+        if (op == O_LT || op == O_LE) { a = i->b; b = i->a; }
+        h_rm(X, 0, 0xdb, 5, h_at(X, b, AX));
+        h_rm(X, 0, 0xdb, 5, h_at(X, a, AX));
+        h_b(X, 0xdf); h_b(X, 0xe9); /* fucomip */
+        h_b(X, 0xdd); h_b(X, 0xd8);
+        h_rr(X, 0, 0x0f90 | cc[op - O_EQ], 0, AX);
+        if (op == O_EQ || op == O_NE) { h_rr(X, 0, op == O_EQ ? 0x0f9b : 0x0f9a, 0, CX); h_op(X, 0, 0, op == O_EQ ? 0x22 : 0x0a, AX, CX, NULL, 0, 1, 0); }
+        d = h_rd(X, i->d, AX);
+        h_rr(X, 0, 0x0fb6, d, AX);
+        h_wd(X, i->d, d);
+        return;
+    }
+    h_rm(X, 0, 0xdb, 5, h_at(X, i->a, AX));
+    if (op == O_NEG || op == O_NOT || op == O_REM) { h_b(X, 0xd9); h_b(X, op == O_NEG ? 0xe0 : op == O_NOT ? 0xe1 : 0xfa); }
+    else { h_rm(X, 0, 0xdb, 5, h_at(X, i->b, AX)); h_b(X, 0xde); h_b(X, op == O_ADD ? 0xc1 : op == O_SUB ? 0xe9 : op == O_MUL ? 0xc9 : 0xf9); }
+    h_rm(X, 0, 0xdb, 7, h_at(X, i->c, AX));
 }
 
 static void h_ins(HX *X, int n) {
@@ -663,13 +777,37 @@ static void h_ins(HX *X, int n) {
     case I_TRAP: h_b(X, 0x0f); h_b(X, 0x0b); return;
     case I_ENTRY: h_entry(X); return;
     case I_CALL: h_call(X, &f->call[i->u.i]); return;
+    case I_EDGE: return;
+    case I_ATOM: h_atom(X, i); return;
+    case I_FENCE: if (i->u.i) { h_b(X, 0x0f); h_b(X, 0xae); h_b(X, 0xf0); } return;
+    case I_X87: h_x87(X, i); return;
+    case I_ASM: h_asm(X, f->as[i->u.i], NULL); return;
+    case I_ALLOCA:
+        h_rr(X, 1, 0x2b, SP, h_ri(X, i->a, AX));
+        d = h_rd(X, i->d, AX);
+        h_rm(X, 1, 0x8d, d, hm(SP, X->out));
+        h_wd(X, i->d, d);
+        return;
+    case I_SETSP: h_rm(X, 1, 0x8d, SP, i->a ? hm(h_ri(X, i->a, AX), -X->out) : hm(BP, -X->frame)); return;
+    case I_IJMP: h_rr(X, 0, 0xff, 4, h_ri(X, i->a, AX)); return;
+    case I_FADDR: d = h_rd(X, i->d, AX); if (i->u.i) h_rm(X, 1, 0x8b, d, hm(BP, 8)); else h_movr(X, 1, d, BP); h_wd(X, i->d, d); return;
+    case I_MULHI:
+        r = h_ri(X, i->b, CX);
+        h_movr(X, i->ty == I64, AX, h_ri(X, i->a, AX));
+        h_rr(X, i->ty == I64, 0xf7, i->mt == I32 || i->mt == I64 ? 5 : 4, r);
+        h_wd(X, i->d, DX);
+        return;
     case I_RET:
+        for (j = 1; j >= 0; j--) if (f->x87[j]) { Ins *p = h_def(X, f->x87[j]); h_rm(X, 0, 0xdb, 5, hm(BP, X->slot[p->u.i] + p->sub * 16)); }
+        if (f->nret == 1 && f->ret[0].ty == V128) h_rm(X, 0, 0x0f10, 0, hm(BP, X->slot[h_def(X, f->ret[0].r)->u.i]));
+        else {
         if (f->nret == 2 && f->ret[1].at == 17) h_loadf(X, f->ret[1].r, 15);
         for (j = 0; j < f->nret; j++) {
             Place *p = &f->ret[j];
             if (p->at == 17) h_rr(X, 0, 0x0f28, 1, 15);
             else if (p->at == 16) h_loadf(X, p->r, 0);
             else { d = p->at ? DX : AX; h_movr(X, p->ty == I64, d, h_ri(X, p->r, d)); }
+        }
         }
         for (j = 0; j < X->nsaved; j++) h_rm(X, 1, 0x8b, X->saved[j], hm(BP, -8 * (j + 1)));
         h_b(X, 0xc9);
@@ -782,13 +920,14 @@ static int64_t h_function(CC *C, Func *f, HObj *o) { /* returns where it begins 
     ROOM(X->def, f->nreg); ROOM(X->ndef, f->nreg); ROOM(X->use, f->nreg); ROOM(X->rem, f->nreg); ROOM(X->loc, f->nreg); ROOM(X->home, f->nreg);
     ROOM(X->slot, f->nslot); ROOM(X->label, f->nlabel);
     for (i = 0; i < f->ncall; i++) { if (f->call[i].narg > most) most = f->call[i].narg; if (i && f->call[i].stack > out) out = f->call[i].stack; }
+    for (i = 0; i < f->nas; i++) if (f->as[i]->nop > most) most = f->as[i]->nop;
     ROOM(u, most + 4); ROOM(d, most + 4);
-    for (i = 0; i < f->nins; i++) if (f->ins[i].op != I_CVT) f->ins[i].ty = (uint8_t)ir_class(f->ins[i].ty); /* mt tells unsigned from signed */
+    for (i = 0; i < f->nins; i++) if (f->ins[i].op == I_X87) out = out < 16 ? 16 : out; else if (f->ins[i].op != I_CVT) f->ins[i].ty = (uint8_t)ir_class(f->ins[i].ty); /* mt tells unsigned from signed */
     for (n = 0, i = 0; i < f->nins; i++) { /* what cannot be reached */
         int op = f->ins[i].op;
         if (op == I_LABEL) n = 0;
         if (n) f->ins[i].op = I_DEAD;
-        if (op == I_JMP || op == I_RET || op == I_TRAP) n = 1;
+        if (op == I_JMP || op == I_RET || op == I_TRAP || op == I_IJMP) n = 1;
     }
     h_count(X, u, d);
     for (i = 1; i < f->nreg; i++) { X->loc[i] = NONE; if (X->ndef[i] == 1) { int op = f->ins[X->def[i]].op; X->rem[i] = op == I_ICONST || op == I_FCONST || op == I_SLOT || op == I_GLOBAL || op == I_FRAME; } }
@@ -803,7 +942,11 @@ static int64_t h_function(CC *C, Func *f, HObj *o) { /* returns where it begins 
     X->frame = 40; /* rbx and r12 to r15 */
     h_allocate(X, u, d);
     if (f->variadic) { X->frame = ALIGN(X->frame + 176, 16); X->save = -X->frame; }
-    for (i = 0; i < f->nslot; i++) { X->frame = ALIGN(X->frame + f->slot[i].size, f->slot[i].align > 16 ? 16 : f->slot[i].align); X->slot[i] = -X->frame; }
+    memset(X->slot, 0, (size_t)f->nslot * sizeof *X->slot);
+    for (i = 0; i < f->nins; i++) if (f->ins[i].op == I_SLOT) X->slot[f->ins[i].u.i] = 1;
+    for (i = 0; i < f->nslot; i++) if (X->slot[i]) { X->frame = ALIGN(X->frame + f->slot[i].size, f->slot[i].align > 16 ? 16 : f->slot[i].align); X->slot[i] = -X->frame; }
+    if (f->nas) { X->frame = ALIGN(X->frame + 40 + (int64_t)most * 8, 16); X->asmarea = -X->frame; }
+    X->out = out = ALIGN(out, 16);
     X->frame = ALIGN(X->frame + out, 16);
     if (X->frame > INT32_MAX / 2) cc_error(C, NULL, "the variables of '%s' are too large", f->name);
     while (o->text.n & 15) h_b(X, 0xcc);
@@ -820,6 +963,20 @@ static int64_t h_function(CC *C, Func *f, HObj *o) { /* returns where it begins 
     }
     for (i = 0; i < f->nins; i++) if (!(f->ins[i].op != I_DEAD && h_pure(&f->ins[i]) && f->ins[i].d && X->rem[f->ins[i].d])) h_ins(X, i);
     for (i = 0; i < X->nfix; i++) { int32_t v = (int32_t)(X->label[X->fix[i].label] - X->fix[i].at - 4); memcpy(o->text.p + X->fix[i].at, &v, 4); }
-    free(X->fix);
+    for (i = 0; i < f->ntaken; i += 2) { Global *g = &C->glob[f->taken[i + 1] - 1]; g->at = X->label[f->taken[i]]; g->def = 1; }
+    if (C->cx) eh_tables(C, f, X->site, X->nsite, X->label, start, (int64_t)o->text.n - start, X->saved, X->nsaved);
+    free(X->fix); free(X->site);
+    return start;
+}
+
+static int64_t h_thunk(CC *C, Sym *s, HObj *o) { /* adds s->val to "this", then goes on at s->fwd */
+    HX x, *X = &x;
+    int64_t start;
+    memset(X, 0, sizeof *X);
+    X->C = C; X->o = o;
+    while (o->text.n & 15) h_b(X, 0xcc);
+    start = (int64_t)o->text.n;
+    h_alui(X, 1, 0, s->life == 3 ? SI : DI, s->val);
+    h_b(X, 0xe9); h_rel(X, s->fwd->global - 1, R_PLT32, -4); h_d(X, 0);
     return start;
 }

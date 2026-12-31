@@ -114,8 +114,8 @@ static void px_ins(Ptx *P, Ins *i) {
         break;
     }
     case I_BITS: buf_f(b, "mov.%s %s, %s;", px_bits(i->ty), R(i->d), R(i->a)); break;
-    case I_LOAD: px_addr(P, i, &reg, &off); buf_f(b, "ld%s.%s.%s %s, [%s+%lld];", i->vol ? ".volatile" : "", px_space(i->as), px_ty[i->mt], R(i->d), reg, (long long)off); break;
-    case I_STORE: px_addr(P, i, &reg, &off); buf_f(b, "st%s.%s.%s [%s+%lld], %s;", i->vol ? ".volatile" : "", px_space(i->as), px_ty[i->mt], reg, (long long)off, R(i->b)); break;
+    case I_LOAD: px_addr(P, i, &reg, &off); buf_f(b, "ld%s.%s.%s %s, [%s+%lld];", i->vol && i->as != RH_PRIVATE ? ".volatile" : "", px_space(i->as), px_ty[i->mt], R(i->d), reg, (long long)off); break;
+    case I_STORE: px_addr(P, i, &reg, &off); buf_f(b, "st%s.%s.%s [%s+%lld], %s;", i->vol && i->as != RH_PRIVATE ? ".volatile" : "", px_space(i->as), px_ty[i->mt], reg, (long long)off, R(i->b)); break;
     case I_ATOM: {
         static const char *const f[] = {"add", "add", "exch", "cas", "min", "max", "and", "or", "xor"};
         int wide = ir_size(i->mt) == 8;
@@ -173,7 +173,7 @@ char *rh_emit_ptx(rh_Module *m, int sm) {
             at += s->size;
             if (s->align > align) align = s->align;
         }
-        buf_f(&b, "\n.visible .entry k_%s(.param .align 8 .b8 A[%d])\n{\n", P.k->name, P.k->argsize + (int)sizeof(rh_Hidden));
+        buf_f(&b, "\n.visible .entry k%d(.param .align 8 .b8 A[%d])\n{\n", (int)(P.k - C->kern), /* names may be too long for the driver */ P.k->argsize + (int)sizeof(rh_Hidden));
         if (at) buf_f(&b, "  .local .align %d .b8 depot[%lld];\n", align, (long long)at);
         buf_f(&b, "  .reg .pred %%p<1>; .reg .b32 %%t<1>; .reg .b64 %%u<1>;\n  .reg .b32 %%i<%d>; .reg .b64 %%l<%d>; .reg .f32 %%f<%d>; .reg .f64 %%d<%d>;\n", P.f->nreg, P.f->nreg, P.f->nreg, P.f->nreg);
         for (j = 0; j < P.f->nins; j++) px_ins(&P, &P.f->ins[j]);

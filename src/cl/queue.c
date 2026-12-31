@@ -342,6 +342,8 @@ static cl_int mem_check(cl_command_queue q, cl_mem m, size_t off, size_t n) {
     return CL_SUCCESS;
 }
 
+static cl_int buf_check(cl_command_queue q, cl_mem m, size_t off, size_t n) { return ISOBJ(m, MAGIC_MEM) && m->img ? CL_INVALID_MEM_OBJECT : mem_check(q, m, off, n); }
+
 static cl_event cmd_new(cl_command_queue q, cl_command_type type, cl_uint n, const cl_event *wait, cl_mem m) {
     cl_event e = obj_new(sizeof *e, MAGIC_EVENT);
     cl_uint i;
@@ -396,7 +398,7 @@ API(cl_int, clFinish, (cl_command_queue q)) {
 static cl_int enq_rw(cl_command_queue q, cl_mem m, cl_bool block, size_t off, size_t size, void *p, cl_uint n, const cl_event *wait, cl_event *out, int write) {
     cl_mem_flags no = CL_MEM_HOST_NO_ACCESS | (write ? CL_MEM_HOST_READ_ONLY : CL_MEM_HOST_WRITE_ONLY);
     CHECK(cmd_check(q, n, wait));
-    CHECK(mem_check(q, m, off, size));
+    CHECK(buf_check(q, m, off, size));
     if (!p) return CL_INVALID_VALUE;
     if (m->flags & no) return CL_INVALID_OPERATION;
     {
@@ -426,7 +428,7 @@ static cl_int enq_rect(cl_command_queue q, cl_mem m, cl_bool block, const size_t
     cl_mem_flags no = CL_MEM_HOST_NO_ACCESS | (write ? CL_MEM_HOST_READ_ONLY : CL_MEM_HOST_WRITE_ONLY);
     Rect a, b;
     CHECK(cmd_check(q, n, wait));
-    CHECK(mem_check(q, m, 0, 0));
+    CHECK(buf_check(q, m, 0, 0));
     if (!p) return CL_INVALID_VALUE;
     CHECK(rect_set(&a, bo, reg, br, bs, m->size));
     CHECK(rect_set(&b, ho, reg, hr, hs, (size_t)-1));
@@ -443,8 +445,8 @@ API(cl_int, clEnqueueWriteBufferRect, (cl_command_queue q, cl_mem m, cl_bool blo
 
 API(cl_int, clEnqueueCopyBuffer, (cl_command_queue q, cl_mem s, cl_mem d, size_t so, size_t to, size_t size, cl_uint n, const cl_event *wait, cl_event *out)) {
     CHECK(cmd_check(q, n, wait));
-    CHECK(mem_check(q, s, so, size));
-    CHECK(mem_check(q, d, to, size));
+    CHECK(buf_check(q, s, so, size));
+    CHECK(buf_check(q, d, to, size));
     if (mem_root(s) == mem_root(d) && s->origin + so < d->origin + to + size && d->origin + to < s->origin + so + size) return CL_MEM_COPY_OVERLAP;
     {
         NEWCMD(e, CL_COMMAND_COPY_BUFFER, s);
@@ -457,8 +459,8 @@ API(cl_int, clEnqueueCopyBuffer, (cl_command_queue q, cl_mem s, cl_mem d, size_t
 API(cl_int, clEnqueueCopyBufferRect, (cl_command_queue q, cl_mem s, cl_mem d, const size_t *so, const size_t *to, const size_t *reg, size_t sr, size_t ss, size_t dr, size_t ds, cl_uint n, const cl_event *wait, cl_event *out)) {
     Rect a, b;
     CHECK(cmd_check(q, n, wait));
-    CHECK(mem_check(q, s, 0, 0));
-    CHECK(mem_check(q, d, 0, 0));
+    CHECK(buf_check(q, s, 0, 0));
+    CHECK(buf_check(q, d, 0, 0));
     CHECK(rect_set(&a, so, reg, sr, ss, s->size));
     CHECK(rect_set(&b, to, reg, dr, ds, d->size));
     if (mem_root(s) == mem_root(d)) { /* do two rows overlap? */
@@ -482,7 +484,7 @@ API(cl_int, clEnqueueCopyBufferRect, (cl_command_queue q, cl_mem s, cl_mem d, co
 
 API(cl_int, clEnqueueFillBuffer, (cl_command_queue q, cl_mem m, const void *pat, size_t ps, size_t off, size_t size, cl_uint n, const cl_event *wait, cl_event *out)) {
     CHECK(cmd_check(q, n, wait));
-    CHECK(mem_check(q, m, off, size));
+    CHECK(buf_check(q, m, off, size));
     if (!pat || !ps || ps > 128 || ps & (ps - 1) || off % ps || size % ps) return CL_INVALID_VALUE;
     {
         NEWCMD(e, CL_COMMAND_FILL_BUFFER, m);
@@ -492,13 +494,12 @@ API(cl_int, clEnqueueFillBuffer, (cl_command_queue q, cl_mem m, const void *pat,
     }
 }
 
-API(void *, clEnqueueMapBuffer, (cl_command_queue q, cl_mem m, cl_bool block, cl_map_flags flags, size_t off, size_t size, cl_uint n, const cl_event *wait, cl_event *out, cl_int *err)) {
-    cl_int s = cmd_check(q, n, wait);
+static void *enq_map(cl_command_queue q, cl_mem m, cl_command_type type, cl_bool block, cl_map_flags flags, size_t off, size_t size, cl_uint n, const cl_event *wait, cl_event *out, cl_int *err) {
+    cl_int s;
     cl_event e;
     cl_mem r;
     struct Mapping *p;
-    if (s) FAIL(s);
-    if ((s = mem_check(q, m, off, size)) != 0) FAIL(s);
+    void *ptr;
     if (!size || !flags || flags & ~(cl_map_flags)(CL_MAP_READ | CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION) || (flags & CL_MAP_WRITE_INVALIDATE_REGION && flags & (CL_MAP_READ | CL_MAP_WRITE))) FAIL(CL_INVALID_VALUE);
     if ((flags & CL_MAP_READ && m->flags & (CL_MEM_HOST_WRITE_ONLY | CL_MEM_HOST_NO_ACCESS)) || (flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION) && m->flags & (CL_MEM_HOST_READ_ONLY | CL_MEM_HOST_NO_ACCESS))) FAIL(CL_INVALID_OPERATION);
     r = mem_root(m);
@@ -506,9 +507,12 @@ API(void *, clEnqueueMapBuffer, (cl_command_queue q, cl_mem m, cl_bool block, cl
     s = mem_hostalloc(r);
     pthread_mutex_unlock(&r->lock);
     if (s) FAIL(CL_MAP_FAILURE);
-    if (!(p = malloc(sizeof *p)) || !(e = cmd_new(q, CL_COMMAND_MAP_BUFFER, n, wait, m))) { free(p); FAIL(CL_OUT_OF_HOST_MEMORY); }
+    if (!(p = malloc(sizeof *p)) || !(e = cmd_new(q, type, n, wait, m))) { free(p); FAIL(CL_OUT_OF_HOST_MEMORY); }
     p->ptr = r->host + m->origin + off;
     p->flags = flags;
+    if (m->img) { off = 0; size = m->size; }
+    p->off = e->off = off; p->size = e->size = size;
+    ptr = p->ptr;
     pthread_mutex_lock(&G);
     p->next = m->mapping;
     m->mapping = p;
@@ -517,12 +521,18 @@ API(void *, clEnqueueMapBuffer, (cl_command_queue q, cl_mem m, cl_bool block, cl
     e->mapflags = flags;
     s = cmd_submit(e, block, out);
     if (err) *err = s;
-    return s ? NULL : r->host + m->origin + off;
+    return s ? NULL : ptr;
+}
+API(void *, clEnqueueMapBuffer, (cl_command_queue q, cl_mem m, cl_bool block, cl_map_flags flags, size_t off, size_t size, cl_uint n, const cl_event *wait, cl_event *out, cl_int *err)) {
+    cl_int s = cmd_check(q, n, wait);
+    if (s || (s = buf_check(q, m, off, size)) != 0) FAIL(s);
+    return enq_map(q, m, CL_COMMAND_MAP_BUFFER, block, flags, off, size, n, wait, out, err);
 }
 
 API(cl_int, clEnqueueUnmapMemObject, (cl_command_queue q, cl_mem m, void *ptr, cl_uint n, const cl_event *wait, cl_event *out)) {
     struct Mapping **p, *x;
     cl_map_flags flags;
+    size_t off, size;
     CHECK(cmd_check(q, n, wait));
     CHECK(mem_check(q, m, 0, 0));
     pthread_mutex_lock(&G);
@@ -530,12 +540,12 @@ API(cl_int, clEnqueueUnmapMemObject, (cl_command_queue q, cl_mem m, void *ptr, c
     if ((x = *p) != NULL) *p = x->next;
     pthread_mutex_unlock(&G);
     if (!x) return CL_INVALID_VALUE;
-    flags = x->flags;
+    flags = x->flags; off = x->off; size = x->size;
     free(x);
     atomic_fetch_sub(&m->maps, 1);
     {
         NEWCMD(e, CL_COMMAND_UNMAP_MEM_OBJECT, m);
-        e->mapflags = flags;
+        e->mapflags = flags; e->off = off; e->size = size;
         return cmd_submit(e, CL_FALSE, out);
     }
 }
@@ -616,7 +626,7 @@ static void pick_local(cl_device_id d, const rh_Kernel *k, cl_uint dim, const si
 }
 
 static cl_int nd_sizes(cl_kernel k, cl_device_id d, int x, cl_uint dim, const size_t *global, const size_t *local, size_t *g, size_t *l, int *empty) {
-    size_t max = d->ops->maxgroup(d, k->prog->build[x].native, k->index[x]), n = 1;
+    size_t max = kern_maxgroup(k, d, x), n = 1;
     cl_uint i;
     const int *reqd = k->k->reqd;
     *empty = !global;
@@ -625,7 +635,7 @@ static cl_int nd_sizes(cl_kernel k, cl_device_id d, int x, cl_uint dim, const si
     if (local) {
         for (i = 0; i < 3; i++) {
             l[i] = i < dim ? local[i] : 1;
-            if (!l[i]) return CL_INVALID_WORK_ITEM_SIZE;
+            if (!l[i]) return CL_INVALID_WORK_GROUP_SIZE;
             if (reqd[0] && l[i] != (size_t)reqd[i]) return CL_INVALID_WORK_GROUP_SIZE;
             if (l[i] > d->maxitem[i]) return CL_INVALID_WORK_ITEM_SIZE;
             if (g[i] % l[i]) return CL_INVALID_WORK_GROUP_SIZE;
@@ -654,10 +664,12 @@ API(cl_int, clEnqueueNDRangeKernel, (cl_command_queue q, cl_kernel k, cl_uint di
     if (empty) { s = enq_marker(q, CL_COMMAND_NDRANGE_KERNEL, n, wait, out); return s; }
     for (i = 0; i < (int)dim; i++) if (off && off[i] + g[i] < off[i]) return CL_INVALID_GLOBAL_OFFSET;
     if (kern_local(k, NULL) > q->dev->localsize) return CL_OUT_OF_RESOURCES;
+    if (k->nsvm && !q->dev->svm) return CL_INVALID_OPERATION;
     for (i = 0; i < k->k->nparam; i++) if (k->arg[i].mem && !ISOBJ(k->arg[i].mem, MAGIC_MEM)) return CL_INVALID_KERNEL_ARGS;
     if (!(L = calloc(1, sizeof *L))) return CL_OUT_OF_HOST_MEMORY;
     if (!(e = cmd_new(q, CL_COMMAND_NDRANGE_KERNEL, n, wait, NULL))) { free(L); return CL_OUT_OF_HOST_MEMORY; }
     e->launch = L;
+    L->build = &k->prog->build[x];
     L->mod = k->prog->build[x].mod;
     L->native = k->prog->build[x].native;
     L->index = k->index[x];
@@ -665,7 +677,7 @@ API(cl_int, clEnqueueNDRangeKernel, (cl_command_queue q, cl_kernel k, cl_uint di
     L->blocksize = (size_t)k->k->argsize + sizeof(rh_Hidden);
     L->block = calloc(1, L->blocksize);
     L->arg = calloc((size_t)k->k->nparam + 1, sizeof *L->arg);
-    e->mems = calloc((size_t)k->k->nparam + 1, sizeof *e->mems);
+    e->mems = calloc((size_t)k->k->nparam + 1 + k->nsvm, sizeof *e->mems);
     if (L->k->uses_printf) { L->printsize = (size_t)1 << 20; L->print = calloc(1, L->printsize); }
     if (!L->block || !L->arg || !e->mems || (L->k->uses_printf && !L->print)) { rhea_clReleaseEvent(e); return CL_OUT_OF_HOST_MEMORY; }
     L->kernel = k;
@@ -673,6 +685,8 @@ API(cl_int, clEnqueueNDRangeKernel, (cl_command_queue q, cl_kernel k, cl_uint di
     pthread_mutex_lock(&k->lock);
     memcpy(L->block, k->block, (size_t)k->k->argsize);
     memcpy(L->arg, k->arg, (size_t)k->k->nparam * sizeof *L->arg);
+    for (i = 0; i < (int)k->nsvm; i++) { rhea_clRetainMemObject(k->svm[i]); e->mems[e->nmems++] = k->svm[i]; }
+    L->nsvm = e->nmems;
     pthread_mutex_unlock(&k->lock);
     for (i = 0; i < k->k->nparam; i++) if (L->arg[i].mem) { rhea_clRetainMemObject(L->arg[i].mem); e->mems[e->nmems++] = L->arg[i].mem; }
     L->dim = dim;
@@ -706,6 +720,27 @@ API(cl_int, clGetKernelSuggestedLocalWorkSizeKHR, (cl_command_queue q, cl_kernel
 
 /* ---- execution, on the thread of the queue ---- */
 
+/* The address of the program-scope variables, which get their first values at the first launch. */
+static cl_int prog_vars(Launch *l, cl_device_id d, uint64_t *addr) {
+    cl_program p = l->kernel->prog;
+    cl_int s = CL_SUCCESS;
+    int i;
+    pthread_mutex_lock(&p->lock);
+    if (!l->build->vars) {
+        cl_mem m = rhea_clCreateBuffer(p->ctx, CL_MEM_COPY_HOST_PTR, l->mod->nvars, l->mod->vars, &s);
+        if (!s) s = mem_on(m, d, 1, addr);
+        for (i = 0; i < l->mod->nfix && !s; i++) {
+            uint64_t v;
+            memcpy(&v, l->mod->vars + l->mod->fix[i], 8);
+            v += *addr;
+            s = d->ops->write(d, *addr + l->mod->fix[i], &v, 8);
+        }
+        if (!s) l->build->vars = m; else if (m) rhea_clReleaseMemObject(m);
+    } else s = mem_on(l->build->vars, d, 1, addr);
+    pthread_mutex_unlock(&p->lock);
+    return s;
+}
+
 static cl_int prepare_kernel(cl_event e, cl_device_id d) { /* gives the buffers their places on the device, and writes the addresses */
     Launch *l = e->launch;
     const rh_Kernel *k = l->k;
@@ -720,18 +755,17 @@ static cl_int prepare_kernel(cl_event e, cl_device_id d) { /* gives the buffers 
         uint64_t addr = 0;
         if (!p->isptr) continue;
         if (p->as == RH_LOCAL) { at = (at + 127) & ~(size_t)127; addr = at; at += l->arg[i].local; }
+        else if (p->image) s = img_on(l->arg[i].mem, d, p->access != 1, &addr);
         else if (l->arg[i].mem) s = mem_on(l->arg[i].mem, d, !(p->isconst || p->as == RH_CONSTANT || l->arg[i].mem->flags & CL_MEM_READ_ONLY), &addr);
+        if (addr && p->as != RH_LOCAL) addr += l->arg[i].off;
         memcpy(l->block + p->off, &addr, 8);
     }
-    /* a buffer that is written as one argument may be read as another */
-    for (i = 0; i < k->nparam && !s; i++) if (k->param[i].isptr && k->param[i].as != RH_LOCAL && l->arg[i].mem) {
-        cl_mem r = mem_root(l->arg[i].mem);
-        if (!d->host && !r->on[d->index].valid) s = CL_OUT_OF_RESOURCES;
-    }
+    for (i = 0; i < (int)l->nsvm && !s; i++) { uint64_t a; s = mem_on(e->mems[i], d, 1, &a); }
     free(off);
+    memset(&h, 0, sizeof h);
+    if (!s && l->mod->nvars) s = prog_vars(l, d, &h.vars);
     if (s) return s;
     l->localmem = at;
-    memset(&h, 0, sizeof h);
     for (i = 0; i < 3; i++) h.offset[i] = l->offset[i];
     h.work_dim = l->dim;
     h.printf_buf = (uint64_t)(uintptr_t)l->print; /* devices with their own memory replace it */
@@ -753,40 +787,62 @@ static cl_int run_kernel(cl_event e, cl_device_id d) {
     return s;
 }
 
+/* Reads, writes, copies or fills a rectangle of up to three dimensions. */
 static cl_int run_rect(cl_event e, cl_device_id d) {
-    size_t y, z;
+    size_t y, z, n = e->region[0], rows = e->region[1], slices = e->region[2];
     uint64_t a, b = 0;
-    int write = e->type == CL_COMMAND_WRITE_BUFFER_RECT;
-    cl_int s = mem_on(e->mem, d, write, &a);
+    int fill = e->type == CL_COMMAND_FILL_IMAGE, write = e->type == CL_COMMAND_WRITE_BUFFER_RECT || e->type == CL_COMMAND_WRITE_IMAGE;
+    cl_int s = mem_on(e->mem, d, write || fill, &a);
     if (!s && e->mem2) s = mem_on(e->mem2, d, 1, &b);
-    for (z = 0; z < e->region[2] && !s; z++) for (y = 0; y < e->region[1] && !s; y++) {
+    if (fill) e->r2 = e->r1;
+    /* rows and slices without gaps become one long row */
+    if (rows == 1) { rows = slices; slices = 1; e->r1.row = e->r1.slice; e->r2.row = e->r2.slice; }
+    if (e->r1.row == n && e->r2.row == n) { n *= rows; rows = slices; slices = 1; e->r1.row = e->r1.slice; e->r2.row = e->r2.slice; if (e->r1.row == n && e->r2.row == n) { n *= rows; rows = 1; } }
+    if (!s && !d->host && !fill && !e->mem2 && rows * slices > 1) { /* every transfer costs time: one for all, if there is not too much between the rows */
+        size_t len = (slices - 1) * e->r1.slice + (rows - 1) * e->r1.row + n;
+        char *t = len == n * rows * slices || (!write && len / 4 <= n * rows * slices) ? malloc(len) : NULL; /* others may write between the rows meanwhile */
+        if (t) {
+            if (!write) s = d->ops->read(d, t, a + e->r1.off, len);
+            for (z = 0; z < slices && !s; z++) for (y = 0; y < rows; y++) {
+                char *u = (char *)e->ptr + e->r2.off + z * e->r2.slice + y * e->r2.row, *v = t + z * e->r1.slice + y * e->r1.row;
+                if (write) memcpy(v, u, n); else memcpy(u, v, n);
+            }
+            if (write && !s) s = d->ops->write(d, a + e->r1.off, t, len);
+            free(t);
+            return s;
+        }
+    }
+    for (z = 0; z < slices && !s; z++) for (y = 0; y < rows && !s; y++) {
         size_t o1 = e->r1.off + z * e->r1.slice + y * e->r1.row, o2 = e->r2.off + z * e->r2.slice + y * e->r2.row;
-        if (e->mem2) s = d->ops->copy(d, b + o2, a + o1, e->region[0]);
-        else if (write) s = d->ops->write(d, a + o1, (char *)e->ptr + o2, e->region[0]);
-        else s = d->ops->read(d, (char *)e->ptr + o2, a + o1, e->region[0]);
+        if (fill) s = d->ops->fill(d, a + o1, e->pattern, e->patsize, n);
+        else if (e->mem2) s = d->ops->copy(d, b + o2, a + o1, n);
+        else if (write) s = d->ops->write(d, a + o1, (char *)e->ptr + o2, n);
+        else s = d->ops->read(d, (char *)e->ptr + o2, a + o1, n);
     }
     return s;
 }
 
 static cl_int command_run(cl_event e) {
     cl_device_id d = e->queue->dev;
-    uint64_t a, b;
-    char *p;
+    uint64_t a;
     cl_int s;
     cl_uint i;
     switch (e->type) {
-    case CL_COMMAND_READ_BUFFER: if (!e->size) return CL_SUCCESS; if ((s = mem_on(e->mem, d, 0, &a)) != 0) return s; return d->ops->read(d, e->ptr, a + e->off, e->size);
-    case CL_COMMAND_WRITE_BUFFER: if (!e->size) return CL_SUCCESS; if ((s = mem_on(e->mem, d, 1, &a)) != 0) return s; return d->ops->write(d, a + e->off, e->ptr, e->size);
-    case CL_COMMAND_READ_BUFFER_RECT: case CL_COMMAND_WRITE_BUFFER_RECT: case CL_COMMAND_COPY_BUFFER_RECT: return run_rect(e, d);
+    case CL_COMMAND_READ_BUFFER: if (!e->size) return CL_SUCCESS; if ((s = mem_part(e->mem, e->off, e->size, d, 0)) != 0) return s; return d->ops->read(d, e->ptr, mem_addr(e->mem, d) + e->off, e->size);
+    case CL_COMMAND_WRITE_BUFFER: if (!e->size) return CL_SUCCESS; if ((s = mem_part(e->mem, e->off, e->size, d, 2)) != 0) return s; return d->ops->write(d, mem_addr(e->mem, d) + e->off, e->ptr, e->size);
+    case CL_COMMAND_READ_BUFFER_RECT: case CL_COMMAND_WRITE_BUFFER_RECT: case CL_COMMAND_COPY_BUFFER_RECT:
+    case CL_COMMAND_READ_IMAGE: case CL_COMMAND_WRITE_IMAGE: case CL_COMMAND_COPY_IMAGE: case CL_COMMAND_COPY_IMAGE_TO_BUFFER: case CL_COMMAND_COPY_BUFFER_TO_IMAGE: case CL_COMMAND_FILL_IMAGE: return run_rect(e, d);
     case CL_COMMAND_COPY_BUFFER:
         if (!e->size) return CL_SUCCESS;
-        if ((s = mem_on(e->mem, d, 0, &a)) != 0 || (s = mem_on(e->mem2, d, 1, &b)) != 0) return s;
-        return d->ops->copy(d, b + e->off2, a + e->off, e->size);
-    case CL_COMMAND_FILL_BUFFER: if (!e->size) return CL_SUCCESS; if ((s = mem_on(e->mem, d, 1, &a)) != 0) return s; return d->ops->fill(d, a + e->off, e->pattern, e->patsize, e->size);
-    case CL_COMMAND_MAP_BUFFER: return mem_host(e->mem, 0, &p);
-    case CL_COMMAND_UNMAP_MEM_OBJECT: return e->mapflags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION) ? mem_host(e->mem, 1, &p) : CL_SUCCESS;
-    case CL_COMMAND_MIGRATE_MEM_OBJECTS:
-        for (i = 0; i < e->nmems; i++) if ((s = e->size & CL_MIGRATE_MEM_OBJECT_HOST ? mem_host(e->mems[i], 0, &p) : mem_on(e->mems[i], d, 0, &a)) != 0) return s;
+        if ((s = mem_part(e->mem, e->off, e->size, d, 0)) != 0 || (s = mem_part(e->mem2, e->off2, e->size, d, 2)) != 0) return s;
+        return d->ops->copy(d, mem_addr(e->mem2, d) + e->off2, mem_addr(e->mem, d) + e->off, e->size);
+    case CL_COMMAND_FILL_BUFFER: if (!e->size) return CL_SUCCESS; if ((s = mem_part(e->mem, e->off, e->size, d, 2)) != 0) return s; return d->ops->fill(d, mem_addr(e->mem, d) + e->off, e->pattern, e->patsize, e->size);
+    case CL_COMMAND_MAP_BUFFER: case CL_COMMAND_MAP_IMAGE: return mem_part(e->mem, e->off, e->size, NULL, e->mapflags & CL_MAP_WRITE_INVALIDATE_REGION && !e->mem->img ? 2 : 0);
+    case CL_COMMAND_UNMAP_MEM_OBJECT: return e->mapflags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION) ? mem_part(e->mem, e->off, e->size, NULL, 1) : CL_SUCCESS;
+    case CL_COMMAND_SVM_FREE: case CL_COMMAND_SVM_MEMCPY: case CL_COMMAND_SVM_MEMFILL: case CL_COMMAND_SVM_MAP: case CL_COMMAND_SVM_UNMAP:
+        return e->type == CL_COMMAND_SVM_FREE || e->type == CL_COMMAND_SVM_MAP || e->type == CL_COMMAND_SVM_UNMAP || e->size ? svm_run(e, d) : CL_SUCCESS;
+    case CL_COMMAND_MIGRATE_MEM_OBJECTS: case CL_COMMAND_SVM_MIGRATE_MEM:
+        for (i = 0; i < e->nmems; i++) if ((s = e->size & CL_MIGRATE_MEM_OBJECT_HOST ? mem_part(e->mems[i], 0, e->mems[i]->size, NULL, 0) : mem_on(e->mems[i], d, 0, &a)) != 0) return s;
         return CL_SUCCESS;
     case CL_COMMAND_NATIVE_KERNEL: e->native(e->ptr); return CL_SUCCESS;
     case CL_COMMAND_NDRANGE_KERNEL: case CL_COMMAND_TASK: return e->launch ? run_kernel(e, d) : CL_SUCCESS;

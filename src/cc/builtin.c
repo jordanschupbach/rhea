@@ -1,11 +1,6 @@
 /* The built-in functions of OpenCL C: which there are, and what their
    arguments and results are. What they do is in prelude.cl or gen.c. */
 
-enum {
-    B_NONE, B_ELEM,  /* works on every lane alone */
-    B_GEOM, B_WI, B_BARRIER, B_FENCE, B_NAN, B_ANY, B_ALL, B_VLOAD, B_VSTORE, B_VLOADH, B_VSTOREH, B_ATOMIC,
-    B_COPY, B_SCOPY, B_WAIT, B_PREFETCH, B_PRINTF, B_SHUFFLE, B_SHUFFLE2, B_CONVERT, B_AS
-};
 enum { WI_DIM, WI_GID, WI_GSIZE, WI_LID, WI_LSIZE, WI_GROUP, WI_NGROUPS, WI_OFFSET, WI_GLIN, WI_LLIN };
 enum { RND_NONE, RND_RTE, RND_RTZ, RND_RTP, RND_RTN };
 
@@ -48,13 +43,28 @@ static const struct { const char *name, *sig; int kind, i; } builtins[] = {
     {"get_work_dim", "0", B_WI, WI_DIM}, {"get_global_id", "1", B_WI, WI_GID}, {"get_global_size", "1", B_WI, WI_GSIZE}, {"get_local_id", "1", B_WI, WI_LID},
     {"get_local_size", "1", B_WI, WI_LSIZE}, {"get_enqueued_local_size", "1", B_WI, WI_LSIZE}, {"get_group_id", "1", B_WI, WI_GROUP}, {"get_num_groups", "1", B_WI, WI_NGROUPS},
     {"get_global_offset", "1", B_WI, WI_OFFSET}, {"get_global_linear_id", "0", B_WI, WI_GLIN}, {"get_local_linear_id", "0", B_WI, WI_LLIN},
-    {"barrier", "", B_BARRIER, 0}, {"work_group_barrier", "", B_BARRIER, 0},
+    {"barrier", "", B_BARRIER, 0}, {"work_group_barrier", "", B_BARRIER, 0}, {"sub_group_barrier", "", B_BARRIER, 0},
     {"mem_fence", "", B_FENCE, 0}, {"read_mem_fence", "", B_FENCE, 0}, {"write_mem_fence", "", B_FENCE, 0},
     {"async_work_group_copy", "", B_COPY, 0}, {"async_work_group_strided_copy", "", B_SCOPY, 0}, {"wait_group_events", "", B_WAIT, 0}, {"prefetch", "", B_PREFETCH, 0},
+    {"read_imagef", "", B_IMAGE, 0}, {"read_imagei", "", B_IMAGE, 1}, {"read_imageui", "", B_IMAGE, 2}, {"write_imagef", "", B_IMAGE, 3}, {"write_imagei", "", B_IMAGE, 4}, {"write_imageui", "", B_IMAGE, 5},
+    {"get_image_width", "", B_IMAGE, 6}, {"get_image_height", "", B_IMAGE, 6}, {"get_image_depth", "", B_IMAGE, 6}, {"get_image_array_size", "", B_IMAGE, 6},
+    {"get_image_channel_data_type", "", B_IMAGE, 6}, {"get_image_channel_order", "", B_IMAGE, 6}, {"get_image_dim", "", B_IMAGE, 7},
+    {"work_group_reduce_add", "", B_GROUP, 1}, {"work_group_reduce_min", "", B_GROUP, 1}, {"work_group_reduce_max", "", B_GROUP, 1}, {"work_group_scan_inclusive_add", "", B_GROUP, 1},
+    {"work_group_scan_inclusive_min", "", B_GROUP, 1}, {"work_group_scan_inclusive_max", "", B_GROUP, 1}, {"work_group_scan_exclusive_add", "", B_GROUP, 1}, {"work_group_scan_exclusive_min", "", B_GROUP, 1},
+    {"work_group_scan_exclusive_max", "", B_GROUP, 1}, {"work_group_all", "", B_GROUP, 0}, {"work_group_any", "", B_GROUP, 0}, {"sub_group_reduce_add", "", B_GROUP, 1},
+    {"sub_group_reduce_min", "", B_GROUP, 1}, {"sub_group_reduce_max", "", B_GROUP, 1}, {"sub_group_scan_inclusive_add", "", B_GROUP, 1}, {"sub_group_scan_inclusive_min", "", B_GROUP, 1},
+    {"sub_group_scan_inclusive_max", "", B_GROUP, 1}, {"sub_group_scan_exclusive_add", "", B_GROUP, 1}, {"sub_group_scan_exclusive_min", "", B_GROUP, 1}, {"sub_group_scan_exclusive_max", "", B_GROUP, 1},
+    {"sub_group_all", "", B_GROUP, 0}, {"sub_group_any", "", B_GROUP, 0}, {"work_group_broadcast", "", B_GROUP, 2}, {"sub_group_broadcast", "", B_GROUP, 3}, {"__rh_sub_groups", "", B_SUBGROUP, 0},
     {"printf", "", B_PRINTF, 0}, {"shuffle", "", B_SHUFFLE, 0}, {"shuffle2", "", B_SHUFFLE2, 0},
 #define A(n, op, args) {"atomic_" n, args, B_ATOMIC, op}, {"atom_" n, args, B_ATOMIC, op}
     A("add", AT_ADD, "1"), A("sub", AT_SUB, "1"), A("xchg", AT_XCHG, "1"), A("cmpxchg", AT_CAS, "2"), A("min", AT_MIN, "1"), A("max", AT_MAX, "1"),
     A("and", AT_AND, "1"), A("or", AT_OR, "1"), A("xor", AT_XOR, "1"), A("inc", AT_ADD, "0"), A("dec", AT_SUB, "0"),
+#undef A
+#define A(n, op, args) {"atomic_" n, args, B_ATOMIC2, op}, {"atomic_" n "_explicit", args "e", B_ATOMIC2, op}
+    A("fetch_add", AT_ADD, "1"), A("fetch_sub", AT_SUB, "1"), A("fetch_min", AT_MIN, "1"), A("fetch_max", AT_MAX, "1"), A("fetch_and", AT_AND, "1"), A("fetch_or", AT_OR, "1"),
+    A("fetch_xor", AT_XOR, "1"), A("exchange", AT_XCHG, "1"), A("load", AT_LOAD, "0"), A("store", AT_STORE, "1"), A("flag_test_and_set", AT_XCHG, "0"), A("flag_clear", AT_STORE, "0"),
+    A("compare_exchange_strong", AT_CMPXCHG, "2"), A("compare_exchange_weak", AT_CMPXCHG, "2"),
+    {"atomic_init", "1i", B_ATOMIC2, AT_STORE}, {"atomic_work_item_fence", "", B_ATOMIC2, AT_FENCE},
 #undef A
 #undef F1
 #undef F2
@@ -273,6 +283,71 @@ static int bi_string(CC *C, Node *n) { /* the index of a string literal among th
     return C->nstr++;
 }
 
+/* ---- images ---- */
+
+static const char *const image_names[] = {"image1d_t", "image1d_array_t", "image1d_buffer_t", "image2d_t", "image2d_array_t", "image2d_depth_t", "image2d_array_depth_t", "image3d_t"};
+enum { K1D, K1DA, K1DB, K2D, K2DA, K2DD, K2DAD, K3D };
+static int bi_image(const Type *t) { int i; for (i = 0; strcmp(image_names[i], t->base->rec->tag->s + 5); i++) {} return i; }
+
+static Node *bi_four(CC *C, Tok *t, Node *v, int kind) { /* a vector of 4, with 0 for what is not there */
+    int n = ty_lanes(v->ty);
+    Node *l, **end;
+    v = nd_conv(C, t, v, n == 1 ? C->base[kind] : ty_vec(C, kind, n), "argument");
+    if (n == 4) return v;
+    l = nd_new(C, N_VECLIT, t, ty_vec(C, kind, 4), NULL, NULL);
+    l->a = NEW(C, Node); *l->a = *v; l->a->next = NULL;
+    for (end = &l->a->next; n < 4; n++, end = &(*end)->next) { Node *z = nd_conv(C, t, nd_int(C, t, C->base[INT], 0), C->base[kind], "argument"); *end = NEW(C, Node); **end = *z; (*end)->next = NULL; }
+    return l;
+}
+
+static Node *bi_imagecall(CC *C, Tok *t, Node **v, int nargs, int op) {
+    static const uint8_t lanes[] = {1, 2, 1, 2, 4, 2, 4, 4};
+    static const char *const fn[] = {"__rh_read_imagef", "__rh_read_imageui", "__rh_read_imageui", "__rh_write_imagef", "__rh_write_imagei", "__rh_write_imageui"};
+    char name[64];
+    Node *w[4], *n;
+    int kind, k, depth, c, want;
+    Sym *s;
+    if (!nargs || !ty_isimage(v[0]->ty)) cc_error(C, t, "'%s' needs an image", t->id->s);
+    kind = bi_image(v[0]->ty);
+    depth = kind == K2DD || kind == K2DAD;
+    k = depth ? kind - 2 : kind;
+    if (op >= 6) {
+        bi_count(C, t, nargs, 1);
+        if ((!strcmp(t->id->s, "get_image_height") && k < K2D) || (!strcmp(t->id->s, "get_image_depth") && k != K3D) || (!strcmp(t->id->s, "get_image_array_size") && k != K1DA && k != K2DA) || (op == 7 && k < K2D)) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[0]->ty));
+        sprintf(name, "__rh_%s", t->id->s);
+        s = cc_id(C, name)->sym;
+        w[0] = nd_ccast(C, t, s->ty->params->ty, v[0]);
+        n = px_call(C, t, s, bi_list(C, w, 1), 1);
+        if (op == 7 && k != K3D) { Node *q = nd_new(C, N_SWZ, t, ty_vec(C, INT, 2), n, NULL); q->swz[1] = 1; return q; }
+        return n;
+    }
+    if (op >= 3 || nargs != 2) bi_count(C, t, nargs, 3);
+    if (depth && op != 0 && op != 3) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[0]->ty));
+    if (nargs == 3 && op < 3 && kind == K1DB) cc_error(C, t, "an image1d_buffer_t is read without a sampler");
+    n = op < 3 ? v[nargs - 1] : v[1];
+    want = lanes[kind];
+    c = ty_elem(n->ty)->kind;
+    if (ty_lanes(n->ty) != want || (n->ty->kind != VEC && !ty_isarith(n->ty)) || (c >= FLOAT && (op >= 3 || nargs == 2)) || c == HALF || c == DOUBLE) cc_error(C, t, "'%s' cannot use '%s' as coordinates for '%s'", t->id->s, ty_str(C, n->ty), ty_str(C, v[0]->ty));
+    w[1] = nd_int(C, t, C->base[INT], k);
+    if (op < 3) {
+        w[2] = nargs == 3 ? v[1] : nd_int(C, t, C->base[UINT], 0);
+        w[3] = bi_four(C, t, n, c == FLOAT ? FLOAT : INT);
+    } else {
+        w[2] = bi_four(C, t, n, INT);
+        c = op == 3 ? FLOAT : op == 4 ? INT : UINT;
+        if (!depth && ty_isarith(v[2]->ty)) v[2] = nd_conv(C, t, v[2], ty_vec(C, c, 4), "argument"); /* as in an assignment */
+        if (ty_lanes(v[2]->ty) != (depth ? 1 : 4)) cc_error(C, t, "'%s' cannot write '%s' to '%s'", t->id->s, ty_str(C, v[2]->ty), ty_str(C, v[0]->ty));
+        w[3] = bi_four(C, t, v[2], c);
+    }
+    sprintf(name, "%s%s", fn[op], op >= 3 ? "" : c == FLOAT ? "_f" : "_i");
+    s = cc_id(C, name)->sym;
+    w[0] = nd_ccast(C, t, s->ty->params->ty, v[0]);
+    n = px_call(C, t, s, bi_list(C, w, 4), 4);
+    if (op == 1) return nd_new(C, N_BITS, t, ty_vec(C, INT, 4), n, NULL);
+    if (depth && op == 0) return nd_new(C, N_SWZ, t, C->base[FLOAT], n, NULL);
+    return n;
+}
+
 static Node *bi_call(CC *C, Tok *t, Node *args, int nargs) {
     int i, idx = bi_find(C, t->id), kind;
     Node *v[64], *n, *a;
@@ -281,7 +356,7 @@ static Node *bi_call(CC *C, Tok *t, Node *args, int nargs) {
     const char *sig = "";
     if (nargs > 64) cc_error(C, t, "too many arguments");
     for (i = 0, a = args; a; a = a->next) v[i++] = a;
-    if (idx > 0) { kind = builtins[idx - 1].kind; sig = builtins[idx - 1].sig; } else kind = bn_parse(t->id->s, &b);
+    if (idx > 0) { kind = builtins[idx - 1].kind; sig = builtins[idx - 1].sig; } else { kind = bn_parse(t->id->s, &b); if (kind && b.kind == DOUBLE && C->o->no_double && !C->inprelude) cc_error(C, t, "this device has no double"); }
     if (kind == B_ELEM) return bi_elem(C, t, t->id->s, sig, v, nargs);
     for (i = 0; i < nargs; i++) v[i] = nd_rval(C, v[i]);
     switch (kind) {
@@ -329,6 +404,23 @@ static Node *bi_call(CC *C, Tok *t, Node *args, int nargs) {
         n = bi_node(C, t, B_WI, builtins[idx - 1].i == WI_DIM ? C->base[UINT] : C->t_size, bi_list(C, v, nargs));
         n->i = builtins[idx - 1].i;
         return n;
+    case B_GROUP: { /* in group.cl; i: 0 a truth, 1 a number, 2 and 3 a number and which work-item */
+        char name[64];
+        int how = builtins[idx - 1].i;
+        Sym *s;
+        if (how != 2) bi_count(C, t, nargs, how == 3 ? 2 : 1);
+        else if (nargs < 2 || nargs > 4) bi_count(C, t, nargs, 2);
+        if (!ty_isarith(v[0]->ty)) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[0]->ty));
+        ty = how == 0 || v[0]->ty->kind < INT ? C->base[INT] : v[0]->ty;
+        v[0] = nd_conv(C, t, v[0], ty, "argument");
+        if (how == 2) { for (i = 1; i < 4; i++) v[i] = i < nargs ? nd_conv(C, t, v[i], C->base[ULONG], "argument") : nd_int(C, t, C->base[ULONG], 0); nargs = 4; }
+        if (how == 3) v[1] = nd_conv(C, t, v[1], C->base[UINT], "argument");
+        sprintf(name, "wg_%s%s", how == 3 ? "sub" : "", strstr(t->id->s, "group_") + 6);
+        if (!(s = bi_prelude(C, name, ty->kind, 0))) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, ty));
+        n = px_call(C, t, s, bi_list(C, v, nargs), nargs);
+        return t->id->s[0] == 's' ? nd_new(C, N_COMMA, t, n->ty, bi_node(C, t, B_SUBGROUP, C->base[UINT], NULL), n) : n;
+    }
+    case B_SUBGROUP: return bi_node(C, t, kind, C->base[UINT], NULL); /* 0; the kernel uses sub-groups */
     case B_BARRIER: case B_FENCE:
         if (nargs != 2 || kind == B_FENCE) bi_count(C, t, nargs, 1);
         v[0] = nd_conv(C, t, v[0], C->base[UINT], "argument");
@@ -369,6 +461,28 @@ static Node *bi_call(CC *C, Tok *t, Node *args, int nargs) {
         n->i = op;
         return n;
     }
+    case B_ATOMIC2: { /* n->hi: 1 if there is more to it than the atomic operation, n->label: the type is atomic_flag */
+        int k, op = builtins[idx - 1].i, want = 1 + sig[0] - '0', flag = !strncmp(t->id->s, "atomic_flag", 11), relaxed = 0, order = want + (op == AT_CMPXCHG);
+        if (op == AT_FENCE) {
+            bi_count(C, t, nargs, 3);
+            n = bi_node(C, t, B_FENCE, C->base[VOID], nd_conv(C, t, v[0], C->base[UINT], "argument"));
+            return n;
+        }
+        if (sig[1] == 'e') {
+            if (nargs != order + 1 && nargs != order + 2) bi_count(C, t, nargs, order + 1);
+            relaxed = v[want]->op == N_ICONST && !v[want]->i && (op != AT_CMPXCHG || (v[order]->op == N_ICONST && !v[order]->i));
+        } else { bi_count(C, t, nargs, want); relaxed = sig[1] == 'i'; }
+        ty = bi_pointee(C, t, v[0], op != AT_LOAD);
+        k = ty->kind;
+        if (!(k == INT || k == UINT || k == LONG || k == ULONG || ((k == FLOAT || k == DOUBLE) && (op == AT_XCHG || op == AT_CMPXCHG || op == AT_LOAD || op == AT_STORE))) || (ty->as == RH_PRIVATE && sig[1] != 'i')) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[0]->ty));
+        if (want == 3 && (v[1]->ty->kind != PTR || !ty_same(ty_plain(C, v[1]->ty->base), ty_plain(C, ty), 0) || v[1]->ty->base->as == RH_CONSTANT)) cc_error(C, t, "'%s' needs a pointer to '%s' here, not '%s'", t->id->s, ty_str(C, ty_plain(C, ty)), ty_str(C, v[1]->ty));
+        for (i = want == 3 ? 2 : 1; i < want; i++) v[i] = nd_conv(C, t, v[i], ty_plain(C, ty), "argument");
+        if (flag) v[want++] = nd_int(C, t, ty_plain(C, ty), op == AT_XCHG);
+        n = bi_node(C, t, kind, op == AT_STORE ? C->base[VOID] : flag || op == AT_CMPXCHG ? C->base[INT] : ty_plain(C, ty), bi_list(C, v, want));
+        n->i = op;
+        n->hi = !relaxed;
+        return n;
+    }
     case B_COPY: case B_SCOPY:
         bi_count(C, t, nargs, kind == B_COPY ? 4 : 5);
         ty = bi_pointee(C, t, v[0], 1);
@@ -388,6 +502,7 @@ static Node *bi_call(CC *C, Tok *t, Node *args, int nargs) {
         if (ty->kind != VEC || m->kind != VEC || !ty_isint(m->base) || ty_bits(m->base) != ty_bits(ty->base) || (nargs == 3 && !ty_same(ty, v[1]->ty, 0))) cc_error(C, t, "invalid arguments for '%s'", t->id->s);
         return bi_node(C, t, kind, ty_vec(C, ty->base->kind, (int)m->len), bi_list(C, v, nargs));
     }
+    case B_IMAGE: return bi_imagecall(C, t, v, nargs, builtins[idx - 1].i);
     case B_PRINTF:
         if (!nargs || (i = bi_string(C, v[0])) < 0) cc_error(C, t, "the format must be a string literal");
         n = bi_node(C, t, kind, C->base[INT], NULL);
@@ -397,6 +512,7 @@ static Node *bi_call(CC *C, Tok *t, Node *args, int nargs) {
             int s;
             if ((s = y->kind == PTR ? bi_string(C, v[i]) : -1) >= 0) v[i] = nd_int(C, t, C->base[LONG], s);
             else if (ty_isint(y)) v[i] = nd_cast(C, t, nd_promote(C, v[i]), C->base[ty_isuns(nd_promote(C, v[i])->ty->kind) ? ULONG : LONG]);
+            else if (ty_elem(y)->kind == FLOAT && C->o->no_double) { Node *x = NEW(C, Node); *x = *v[i]; x->next = NULL; v[i] = px_call(C, t, bi_prelude(C, "widen", FLOAT, ty_lanes(y)), x, 1); }
             else if (ty_isflo(y)) v[i] = nd_cast(C, t, v[i], C->base[DOUBLE]);
             else if (y->kind != PTR && y->kind != VEC) cc_error(C, t, "'printf' cannot take '%s'", ty_str(C, y));
         }

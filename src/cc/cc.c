@@ -7,12 +7,35 @@
 #include "parse_host.c"
 #include "builtin.c"
 #include "gen.c"
+#include "gen_wide.c"
 #include "gen_host.c"
+#include "gen_cxx.c"
 #include "emit_c.c"
 #include "emit_ptx.c"
 #include "emit_spirv.c"
 #include "emit_x64.c"
 #include "emit_host.c"
+#include "asm_host.c"
+#include "opt.c"
+#include "cxx/cxx.h"
+#include "cxx/base.c"
+#include "cxx/type.c"
+#include "cxx/conv.c"
+#include "cxx/apply.c"
+#include "cxx/expr.c"
+#include "cxx/class.c"
+#include "cxx/mangle.c"
+#include "cxx/init.c"
+#include "cxx/func.c"
+#include "cxx/stmt.c"
+#include "cxx/const.c"
+#include "cxx/decl.c"
+#include "cxx/vtab.c"
+#include "cxx/misc.c"
+#include "cxx/try.c"
+#include "cxx/lambda.c"
+#include "cxx/tmpl.c"
+#include "cxx/main.c"
 #include "cl_text.h" /* prelude.cl and macros.cl, made by cmake */
 
 static void cc_keywords(CC *C) {
@@ -26,7 +49,7 @@ static void cc_keywords(CC *C) {
     static const uint8_t len[] = {2, 3, 4, 8, 16};
     char s[40];
     size_t i, j;
-    for (i = 1; i < K_END; i++) if (i != K_vector && i != K_attribute && i != K_alignof && !(i >= K_uchar && i <= K_ulong) && !(i >= K_thread_local && i <= K_alignas) && !(i >= K_static_assert && i <= K_asm)) cc_id(C, names[i])->kw = (int)i;
+    for (i = 1; i < K_END; i++) if (i != K_vector && i != K_attribute && i != K_alignof && !(i >= K_uchar && i <= K_ulong) && !(i >= K_thread_local && i <= K_auto_type) && !(i >= K_static_assert && i <= K_label)) cc_id(C, names[i])->kw = (int)i;
     cc_id(C, "_Alignof")->kw = K_alignof;
     for (i = 0; i < sizeof under / sizeof *under; i++) {
         int k = K_NONE;
@@ -107,7 +130,7 @@ static CC *cc_new(const rh_Options *o) {
     C->o = o;
     C->std = 120;
     C->funcend = &C->funcs;
-    for (i = 0; i <= LDBL; i++) C->base[i] = ty_new(C, i, NULL);
+    for (i = 0; i <= UINT128; i++) C->base[i] = ty_new(C, i, NULL);
     C->t_size = C->base[ULONG];
     if (o->target == RH_HOST) { C->host = 1; cc_hostwords(C); } else cc_keywords(C);
     return C;
@@ -134,11 +157,19 @@ static void cc_begin(CC *C, const char *name, const char *text) { /* makes a tex
 
 static void cc_drain(CC *C) { while (pp_next(C)->k != T_EOF) {} }
 
+/* what OpenCL C 2.0 and 3.0 have in addition */
+static const char types_20[] =
+    "typedef int atomic_int; typedef uint atomic_uint; typedef long atomic_long; typedef ulong atomic_ulong; typedef float atomic_float; typedef double atomic_double;"
+    "typedef int atomic_flag; typedef ulong atomic_size_t; typedef ulong atomic_uintptr_t; typedef long atomic_intptr_t; typedef long atomic_ptrdiff_t;"
+    "typedef enum { memory_order_relaxed, memory_order_acquire = 2, memory_order_release, memory_order_acq_rel, memory_order_seq_cst } memory_order;"
+    "typedef enum { memory_scope_work_item, memory_scope_work_group, memory_scope_device, memory_scope_all_svm_devices, memory_scope_all_devices = 3, memory_scope_sub_group } memory_scope;\n";
+
 static void cc_macros(CC *C, const char *defs) {
     static const char *const special[] = {"__LINE__", "__FILE__", "__COUNTER__"};
-    char s[80];
+    char s[120];
     int i;
-    sprintf(s, "#define RHEA_CL_STD %d\n%s", C->std, C->std != 110 && C->std != 100 ? "#define FP_FAST_FMAF 1\n" : "");
+    if (C->std >= 200) { cc_begin(C, "<built-in>", "#define ATOMIC_VAR_INIT(x) (x)\n#define ATOMIC_FLAG_INIT 0\n#define CLK_IMAGE_MEM_FENCE 4\n"); cc_drain(C); }
+    sprintf(s, "#define RHEA_CL_STD %d\n%s%s", C->std, C->o->no_double ? "#define RHEA_NO_DOUBLE\n" : "", C->std != 110 && C->std != 100 ? "#define FP_FAST_FMAF 1\n" : "");
     cc_begin(C, "<built-in>", s);
     cc_drain(C);
     cc_begin(C, "<built-in>", (const char *)macros_cl);
@@ -159,11 +190,35 @@ static void cc_parse(CC *C) {
     while (C->t->k != T_EOF) pd_toplevel(C);
 }
 
+#define SR_MARK "#pragma rhea spirv\n" /* the first line of a source made by read_spirv.c */
 static char *cc_takelog(CC *C) { char *p = C->log.p; memset(&C->log, 0, sizeof C->log); return p; }
+
+static void cc_vars(CC *C, rh_Module *m) { /* the first values of the program-scope variables */
+    int i, j;
+    m->nvars = (size_t)C->varsize;
+    m->vars = cc_alloc(C, (size_t)C->varsize + 1);
+    for (i = 0; i < C->nglob; i++) m->nfix += C->glob[i].isvar ? C->glob[i].nrel : 0;
+    m->fix = cc_alloc(C, ((size_t)m->nfix + 1) * sizeof *m->fix);
+    m->nfix = 0;
+    for (i = 0; i < C->nglob; i++) {
+        Global *g = &C->glob[i];
+        if (g->isvar) memcpy(m->vars + g->at, g->data, (size_t)g->size);
+        for (j = 0; j < g->nrel; j++) {
+            Global *to = &C->glob[g->rel[j].global];
+            uint64_t v = (uint64_t)(to->at + g->rel[j].add);
+            if (!g->isvar && !to->isvar) continue;
+            if (!g->isvar || !to->isvar) cc_error(C, NULL, "the address of a __global variable cannot be in a __constant one, or the other way round");
+            m->fix[m->nfix++] = (size_t)(g->at + g->rel[j].off);
+            memcpy(m->vars + g->at + g->rel[j].off, &v, 8);
+        }
+    }
+}
 
 rh_Module *rh_compile(const rh_Options *o, const char *const *src, int nsrc, char **log) {
     CC *C = cc_new(o);
     rh_Module *m = NULL;
+    static const rh_Module none;
+    rh_Module vars = none;
     Buf defs = {0};
     char bad[256] = "";
     volatile int ok = 0;
@@ -173,28 +228,43 @@ rh_Module *rh_compile(const rh_Options *o, const char *const *src, int nsrc, cha
         int i, mark;
         Sym *f;
         C->inprelude = 1;
+        if (o->flush32) { cc_begin(C, "<prelude>", "#define FLUSH32\n"); cc_drain(C); }
+        if (o->no_double) { cc_begin(C, "<prelude>", "#define NO_DOUBLE\n"); cc_drain(C); }
         if (o->weak_div) { cc_begin(C, "<prelude>", "#define WEAK_DIV\n"); cc_drain(C); }
         cc_begin(C, "<prelude>", (const char *)prelude_cl);
         cc_parse(C);
+        cc_begin(C, "<images>", (const char *)image_cl);
+        cc_parse(C);
+        { char s[40]; sprintf(s, "#define RH_GROUP %d\n", o->target == RH_CPU ? RH_GROUP_CPU : RH_GROUP_GPU); cc_begin(C, "<groups>", s); cc_drain(C); }
+        cc_begin(C, "<groups>", (const char *)group_cl);
+        cc_parse(C);
+        { Sym *y = cc_id(C, "sampler_t")->sym; y->ty = ty_qual(C, y->ty, Q_CONST, 0); y->ty->q = 0; y->ty->rec = &sampler_rec; }
         C->inprelude = 0;
         mark = C->nbind;
         for (i = 0; i < nsrc; i++) {
             Sym *g;
+            int std = C->std, single = C->fp32const, il = !strncmp(src[i], SR_MARK, sizeof SR_MARK - 1);
+            if (il) { C->std = 300; C->fp32const = 0; }
+            C->spirv = il;
             sc_leave(C, mark);
             cc_clearmacros(C);
             cc_macros(C, defs.p);
+            if (C->std >= 200) { C->inprelude = 1; cc_begin(C, "<built-in>", types_20); cc_parse(C); C->inprelude = 0; }
             cc_begin(C, "<source>", src[i]);
             cc_parse(C);
             for (f = C->funcs; f; f = f->next) if (f->body && !f->prelude && !f->isstatic) /* defined in two sources? */
                 for (g = f->next; g; g = g->next) if (g->name == f->name && g->body && !g->isstatic) cc_error(C, g->tok, "'%s' is defined twice", f->name->s);
+            C->std = std; C->fp32const = single;
         }
-        for (f = o->check_only ? NULL : C->funcs; f; f = f->next) if (f->iskernel && f->body) g_kernel(C, f);
+        for (f = o->check_only ? NULL : C->funcs; f; f = f->next) if (f->iskernel && f->body) { g_kernel(C, f); if (o->target == RH_CPU) op_function(C, C->f); }
+        if (!o->check_only) cc_vars(C, &vars);
         ok = 1;
     }
     free(defs.p);
     if (log) *log = cc_takelog(C);
     if (!ok) { cc_delete(C); return NULL; }
     m = cc_xalloc(NULL, sizeof *m);
+    *m = vars;
     m->kernel = C->kern; m->nkernel = C->nkern;
     m->str = C->str; m->nstr = C->nstr;
     m->priv = C;
@@ -207,7 +277,7 @@ void rh_free(rh_Module *m) { if (m) { cc_delete(m->priv); free(m); } }
 static char *cc_text(CC *C, size_t *n) { /* the input after preprocessing */
     Buf out = {0};
     Tok *t;
-    int line = 1;
+    int line = 1, last = 0;
     File *f = NULL;
     buf_put(&out, "", 0);
     while ((t = pp_next(C))->k != T_EOF) {
@@ -217,7 +287,9 @@ static char *cc_text(CC *C, size_t *n) { /* the input after preprocessing */
             line = t->line;
         }
         while (line < t->line) { buf_put(&out, "\n", 1); line++; }
-        if (t->sp || (out.n && out.p[out.n - 1] != '\n')) buf_put(&out, " ", 1);
+        if (C->cxsrc && !t->sp && !t->bol && ((last == ':' && t->k == ':') || ((last == '.' || last == T_ARROW) && t->k == '*') || ((last == T_STR || last == T_CHR) && t->k == T_ID))) { } /* C++ reads these as one */
+        else if (t->sp || (out.n && out.p[out.n - 1] != '\n')) buf_put(&out, " ", 1);
+        last = t->k;
         buf_put(&out, t->s, (size_t)t->len);
     }
     buf_put(&out, "\n", 1);
@@ -228,9 +300,11 @@ static char *cc_text(CC *C, size_t *n) { /* the input after preprocessing */
 char *rh_preprocess(const rh_Options *o, const char *src, char **log) {
     CC *C = cc_new(o);
     Buf defs = {0};
+    int spirv = !strncmp(src, SR_MARK, sizeof SR_MARK - 1);
     char bad[256] = "", *volatile text = NULL;
     volatile int ok = 0;
     if (cc_options(C, o->options, &defs, bad, sizeof bad)) buf_f(&C->log, "error: unknown option '%s'\n", bad);
+    else if (spirv) { if (!(text = strdup(src))) abort(); ok = 1; }
     else if (!setjmp(C->err)) {
         size_t n;
         char *p;
@@ -247,4 +321,5 @@ char *rh_preprocess(const rh_Options *o, const char *src, char **log) {
     return text;
 }
 
+#include "read_spirv.c"
 #include "object.c"

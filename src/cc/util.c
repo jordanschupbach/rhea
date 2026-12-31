@@ -87,6 +87,7 @@ static void cc_message(CC *C, Tok *t, const char *kind, const char *fmt, va_list
 
 static _Noreturn void cc_error(CC *C, Tok *t, const char *fmt, ...) {
     va_list ap;
+    if (C->soft) longjmp(*C->soft, 1);
     va_start(ap, fmt);
     cc_message(C, t, "error", fmt, ap);
     va_end(ap);
@@ -95,7 +96,7 @@ static _Noreturn void cc_error(CC *C, Tok *t, const char *fmt, ...) {
 
 static void cc_warn(CC *C, Tok *t, const char *fmt, ...) {
     va_list ap;
-    if (C->nowarn || C->inprelude) return;
+    if (C->nowarn || C->inprelude || C->soft) return;
     va_start(ap, fmt);
     cc_message(C, t, C->werror ? "error" : "warning", fmt, ap);
     va_end(ap);

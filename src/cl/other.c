@@ -1,54 +1,42 @@
-/* Optional features that rhea does not have (images, samplers, pipes, shared
-   virtual memory, sub-groups), and the table for ICD loaders. */
+/* Pipes, which rhea does not have, sub-groups, and the table for ICD loaders. */
 
-API(cl_int, clGetSupportedImageFormats, (cl_context c, cl_mem_flags f, cl_mem_object_type t, cl_uint n, cl_image_format *out, cl_uint *num)) {
-    (void)f; (void)t; (void)n; (void)out;
-    if (!ISOBJ(c, MAGIC_CTX)) return CL_INVALID_CONTEXT;
-    if (num) *num = 0;
-    return CL_SUCCESS;
-}
 #define NOCREATE(T, name, params) API(T, name, params) { if (!ISOBJ(c, MAGIC_CTX)) FAIL(CL_INVALID_CONTEXT); FAIL(CL_INVALID_OPERATION); }
-NOCREATE(cl_mem, clCreateImage, (cl_context c, cl_mem_flags f, const cl_image_format *fmt, const cl_image_desc *desc, void *p, cl_int *err))
-NOCREATE(cl_mem, clCreateImageWithProperties, (cl_context c, const cl_mem_properties *pr, cl_mem_flags f, const cl_image_format *fmt, const cl_image_desc *desc, void *p, cl_int *err))
-NOCREATE(cl_mem, clCreateImage2D, (cl_context c, cl_mem_flags f, const cl_image_format *fmt, size_t w, size_t h, size_t row, void *p, cl_int *err))
-NOCREATE(cl_mem, clCreateImage3D, (cl_context c, cl_mem_flags f, const cl_image_format *fmt, size_t w, size_t h, size_t d, size_t row, size_t slice, void *p, cl_int *err))
 NOCREATE(cl_mem, clCreatePipe, (cl_context c, cl_mem_flags f, cl_uint size, cl_uint n, const cl_pipe_properties *pr, cl_int *err))
-NOCREATE(cl_sampler, clCreateSampler, (cl_context c, cl_bool norm, cl_addressing_mode a, cl_filter_mode f, cl_int *err))
-NOCREATE(cl_sampler, clCreateSamplerWithProperties, (cl_context c, const cl_sampler_properties *pr, cl_int *err))
 
-API(cl_int, clGetImageInfo, (cl_mem m, cl_image_info what, size_t cap, void *out, size_t *ret)) { return CL_INVALID_MEM_OBJECT; }
 API(cl_int, clGetPipeInfo, (cl_mem m, cl_pipe_info what, size_t cap, void *out, size_t *ret)) { return CL_INVALID_MEM_OBJECT; }
-API(cl_int, clRetainSampler, (cl_sampler s)) { return CL_INVALID_SAMPLER; }
-API(cl_int, clReleaseSampler, (cl_sampler s)) { return CL_INVALID_SAMPLER; }
-API(cl_int, clGetSamplerInfo, (cl_sampler s, cl_sampler_info what, size_t cap, void *out, size_t *ret)) { return CL_INVALID_SAMPLER; }
 
-#define NOQUEUE(name, params) API(cl_int, name, params) { return ISOBJ(q, MAGIC_QUEUE) ? CL_INVALID_OPERATION : CL_INVALID_COMMAND_QUEUE; }
-#define WAIT cl_uint n, const cl_event *wait, cl_event *out
-NOQUEUE(clEnqueueReadImage, (cl_command_queue q, cl_mem m, cl_bool b, const size_t *org, const size_t *reg, size_t row, size_t slice, void *p, WAIT))
-NOQUEUE(clEnqueueWriteImage, (cl_command_queue q, cl_mem m, cl_bool b, const size_t *org, const size_t *reg, size_t row, size_t slice, const void *p, WAIT))
-NOQUEUE(clEnqueueFillImage, (cl_command_queue q, cl_mem m, const void *col, const size_t *org, const size_t *reg, WAIT))
-NOQUEUE(clEnqueueCopyImage, (cl_command_queue q, cl_mem s, cl_mem d, const size_t *so, const size_t *to, const size_t *reg, WAIT))
-NOQUEUE(clEnqueueCopyImageToBuffer, (cl_command_queue q, cl_mem s, cl_mem d, const size_t *so, const size_t *reg, size_t to, WAIT))
-NOQUEUE(clEnqueueCopyBufferToImage, (cl_command_queue q, cl_mem s, cl_mem d, size_t so, const size_t *to, const size_t *reg, WAIT))
-API(void *, clEnqueueMapImage, (cl_command_queue q, cl_mem m, cl_bool b, cl_map_flags f, const size_t *org, const size_t *reg, size_t *row, size_t *slice, WAIT, cl_int *err)) { FAIL(ISOBJ(q, MAGIC_QUEUE) ? CL_INVALID_OPERATION : CL_INVALID_COMMAND_QUEUE); }
-NOQUEUE(clEnqueueSVMFree, (cl_command_queue q, cl_uint np, void **p, void (CL_CALLBACK *fn)(cl_command_queue, cl_uint, void **, void *), void *user, WAIT))
-NOQUEUE(clEnqueueSVMMemcpy, (cl_command_queue q, cl_bool b, void *d, const void *s, size_t size, WAIT))
-NOQUEUE(clEnqueueSVMMemFill, (cl_command_queue q, void *p, const void *pat, size_t ps, size_t size, WAIT))
-NOQUEUE(clEnqueueSVMMap, (cl_command_queue q, cl_bool b, cl_map_flags f, void *p, size_t size, WAIT))
-NOQUEUE(clEnqueueSVMUnmap, (cl_command_queue q, void *p, WAIT))
-NOQUEUE(clEnqueueSVMMigrateMem, (cl_command_queue q, cl_uint np, const void **p, const size_t *sizes, cl_mem_migration_flags f, WAIT))
-API(void *, clSVMAlloc, (cl_context c, cl_svm_mem_flags f, size_t size, cl_uint align)) { return NULL; }
-API(void, clSVMFree, (cl_context c, void *p)) { }
-API(cl_int, clSetKernelArgSVMPointer, (cl_kernel k, cl_uint i, const void *p)) { return ISOBJ(k, MAGIC_KERNEL) ? CL_INVALID_OPERATION : CL_INVALID_KERNEL; }
-API(cl_int, clSetKernelExecInfo, (cl_kernel k, cl_kernel_exec_info what, size_t size, const void *p)) { return ISOBJ(k, MAGIC_KERNEL) ? CL_INVALID_OPERATION : CL_INVALID_KERNEL; }
-API(cl_int, clGetKernelSubGroupInfo, (cl_kernel k, cl_device_id d, cl_kernel_sub_group_info what, size_t nin, const void *in, size_t cap, void *out, size_t *ret)) { return ISOBJ(k, MAGIC_KERNEL) ? CL_INVALID_OPERATION : CL_INVALID_KERNEL; }
+API(cl_int, clGetKernelSubGroupInfo, (cl_kernel k, cl_device_id d, cl_kernel_sub_group_info what, size_t nin, const void *in, size_t cap, void *out, size_t *ret)) { /* a sub-group is a whole work-group */
+    size_t v[3] = {1, 1, 1}, n = nin / sizeof *v, i;
+    int x;
+    if (!ISOBJ(k, MAGIC_KERNEL)) return CL_INVALID_KERNEL;
+    if (!d && k->prog->ndev == 1) d = k->prog->dev[0];
+    if (!d || (x = prog_dev(k->prog, d)) < 0 || k->index[x] < 0) return CL_INVALID_DEVICE;
+    switch (what) {
+    case CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE: case CL_KERNEL_SUB_GROUP_COUNT_FOR_NDRANGE:
+        if (!in || nin % sizeof *v || n < 1 || n > 3) return CL_INVALID_VALUE;
+        memcpy(v, in, nin);
+        for (i = 1; i < 3; i++) v[0] *= v[i];
+        INFO(size_t, what == CL_KERNEL_SUB_GROUP_COUNT_FOR_NDRANGE ? 1 : v[0]);
+    case CL_KERNEL_LOCAL_SIZE_FOR_SUB_GROUP_COUNT:
+        if (!in || nin != sizeof n || (out && (cap % sizeof *v || cap < sizeof *v || cap > sizeof v))) return CL_INVALID_VALUE;
+        memcpy(&n, in, sizeof n);
+        v[0] = kern_maxgroup(k, d, x);
+        if (n != 1) v[0] = v[1] = v[2] = 0;
+        return info(v, out ? cap : sizeof v, cap, out, ret);
+    case CL_KERNEL_MAX_NUM_SUB_GROUPS: INFO(size_t, 1);
+    case CL_KERNEL_COMPILE_NUM_SUB_GROUPS: INFO(size_t, 0);
+    }
+    return CL_INVALID_VALUE;
+}
 
 API(void *, clGetExtensionFunctionAddress, (const char *name)) {
-    union { void *p; cl_int (*ids)(cl_uint, cl_platform_id *, cl_uint *); cl_int (*local)(cl_command_queue, cl_kernel, cl_uint, const size_t *, const size_t *, size_t *); } u;
+    union { void *p; cl_int (*sub)(cl_kernel, cl_device_id, cl_kernel_sub_group_info, size_t, const void *, size_t, void *, size_t *); cl_int (*ids)(cl_uint, cl_platform_id *, cl_uint *); cl_int (*local)(cl_command_queue, cl_kernel, cl_uint, const size_t *, const size_t *, size_t *); cl_program (*il)(cl_context, const void *, size_t, cl_int *); } u;
     u.p = NULL;
     if (!name) return NULL;
     if (!strcmp(name, "clIcdGetPlatformIDsKHR")) u.ids = rhea_clIcdGetPlatformIDsKHR;
     else if (!strcmp(name, "clGetKernelSuggestedLocalWorkSizeKHR")) u.local = rhea_clGetKernelSuggestedLocalWorkSizeKHR;
+    else if (!strcmp(name, "clGetKernelSubGroupInfoKHR")) u.sub = rhea_clGetKernelSubGroupInfo;
+    else if (!strcmp(name, "clCreateProgramWithILKHR")) u.il = rhea_clCreateProgramWithIL;
     return u.p;
 }
 API(void *, clGetExtensionFunctionAddressForPlatform, (cl_platform_id p, const char *name)) { return p == &platform ? rhea_clGetExtensionFunctionAddress(name) : NULL; }

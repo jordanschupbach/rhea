@@ -11,6 +11,9 @@ typedef struct {
     const char *name, *type; /* the type as written, for clGetKernelArgInfo */
     int as;                  /* address space of what a pointer points to; RH_PRIVATE for values */
     int isptr, isconst, isvolatile, isrestrict;
+    int image;               /* 1 and more: the type of image, see image_names in builtin.c; the argument is the address of an rh_Image */
+    int access;              /* of images: 1 read_only, 2 write_only, 3 read_write */
+    int sampler;             /* a sampler_t; the argument is a number, see rh_Sampler */
     int off, size;           /* place in the argument block */
 } rh_Param;
 
@@ -24,24 +27,33 @@ typedef struct {
     int barrier;             /* work-items have to wait for each other */
     int reqd[3], hint[3];    /* work-group size attributes, 0 if absent */
     int uses_printf;
+    int subgroups;           /* uses sub-groups: at most RH_SUBGROUP work-items in a group, which is one sub-group */
     int wave;                /* how many work-items run in step, or 0; set by the device */
     int fn;                  /* index of the IR function */
 } rh_Kernel;
 
 /* Follows the argument block of every kernel, aligned to 8. */
-typedef struct { uint64_t offset[3], printf_buf; uint32_t work_dim, pad; } rh_Hidden;
+typedef struct { uint64_t offset[3], printf_buf, vars; uint32_t work_dim, pad; } rh_Hidden; /* vars: the address of the program-scope variables */
 
 /* The push constants of a kernel for Vulkan. The argument block follows, if there
    is room for it; otherwise args is its address. */
 typedef struct { uint64_t globals, args; uint32_t base[3], groups[3]; } rh_Push;
+
+/* What a kernel knows about an image: like __rh_img in image.cl. The pixel x, y, z is at data + x * size + y * row + z * slice, where y is
+   the layer of a 1D array and z that of a 2D array. h and d are 1 if it has no such side; n: layers; count: numbers in a pixel. */
+typedef struct { uint64_t data, slice; uint32_t w, h, d, n, row, order, type, size, count, pad; } rh_Image;
+enum { RH_S_NORM = 1, RH_S_EDGE = 2, RH_S_CLAMP = 4, RH_S_REPEAT = 6, RH_S_MIRROR = 8, RH_S_NEAREST = 16, RH_S_LINEAR = 32 }; /* CLK_.. in macros.cl */
 
 typedef struct { const char *s; int len; } rh_Str;
 
 typedef struct rh_Module {
     rh_Kernel *kernel; int nkernel;
     rh_Str *str; int nstr;   /* format strings and strings printed with %s */
+    char *vars; size_t nvars; /* the program-scope variables: their first values */
+    size_t *fix; int nfix;    /* those that are addresses of others: they are offsets, to which the address of vars is to be added */
     void *priv;
 } rh_Module;
+enum { RH_GROUP_CPU = 4096, RH_GROUP_GPU = 1024, RH_SUBGROUP = 128 }; /* the most work-items in a group */
 
 typedef struct { const char *name, *text; } rh_Header;
 typedef struct {
@@ -49,7 +61,10 @@ typedef struct {
     int soft_math;           /* use our own math functions even where the target has them */
     int simd;                /* for rh_emit_x64: like a GPU, products and sums in one step, few branches; needs soft_math */
     int weak_div;            /* the division and square root of the target are not accurate for all numbers */
+    int flush32;             /* the target takes float numbers below 0x1p-126 for 0 */
+    int no_double;           /* the target has no double: programs cannot use it, and our own functions do without */
     int check_only;          /* the source may use functions of others: only parse it, the module has no kernels */
+    int noopt;               /* host programs: leave out opt.c */
     const char *options;     /* as given to clBuildProgram */
     const rh_Header *headers; int nheaders;
 } rh_Options;
@@ -87,7 +102,14 @@ RH_API size_t rh_globals(rh_Module *m, void *out, uint64_t base);
 
 /* A C source file for this computer, x86-64 Linux: an ELF object file, malloced, or NULL. *deps receives the names of
    the files that were read, each ended by a newline; it may be NULL. */
-typedef struct { const char *file, *text, *defs; const char *const *dirs; int ndirs, nowarn, werror, preprocess; } rh_HostOptions;
+typedef struct { const char *file, *text, *defs; const char *const *dirs; int ndirs, nowarn, werror, preprocess, noopt, cxx; } rh_HostOptions; /* cxx: the file is C++ */
 RH_API char *rh_compile_host(const rh_HostOptions *o, size_t *n, char **deps, char **log);
+
+
+/* SPIR-V for OpenCL as input: rh_read_spirv makes a source for rh_compile from it, malloced, or NULL. The constants whose values can be set
+   before are found by rh_spirv_specs, which returns how many there are, or -1 if it is not SPIR-V. */
+typedef struct { uint32_t id, size; uint64_t value; int set; } rh_Spec;
+RH_API int rh_spirv_specs(const void *il, size_t n, rh_Spec *out, int cap);
+RH_API char *rh_read_spirv(const void *il, size_t n, rh_Spec *spec, int nspec, char **log);
 
 #endif

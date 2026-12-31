@@ -44,7 +44,7 @@ typedef struct {
     int size_at[3], local_at[4];
     uint32_t f32, f64;                    /* the types, if used */
     int small, atomic64, fma, argpush, dead;
-    BB *b; int nb, *order, nreach;
+    BB *b; int nb, *order, nreach, bad;
     Loop *loop;
 } Spv;
 
@@ -448,6 +448,12 @@ static void sp_ins(Spv *S, Ins *i) {
         }
         if (ISCMP(i->op)) { sp_setbool(S, i->d, sp_v(S, cmp[flt ? 2 : sg][i->op - O_EQ], sp_bool(S), 2, a, b, 0)); return; }
         if (flt) { sp_set(S, i->d, sp_fop(S, fop[i->op], T, a, b)); return; }
+        if (i->op == O_SHR && sg && t == I64 && S->konst[i->b] && S->kval[i->b] > 0 && S->kval[i->b] <= 32) { /* in halves: NVIDIA's compiler gets addresses wrong that contain (long)(x << 32) >> 32, or >> 30 */
+            uint32_t n = (uint32_t)S->kval[i->b], h = sp_high(S, a), l = h;
+            if (n < 32) l = sp_v(S, Sp_BitwiseOr, U32T, 2, sp_v(S, Sp_ShiftRightLogical, U32T, 2, sp_low(S, a), sp_u32(S, n), 0), sp_v(S, Sp_ShiftLeftLogical, U32T, 2, h, sp_u32(S, 32 - n), 0), 0);
+            sp_set(S, i->d, sp_pair(S, l, sp_v(S, Sp_ShiftRightArithmetic, U32T, 2, h, sp_u32(S, n < 32 ? n : 31), 0)));
+            return;
+        }
         if (i->op == O_DIV) b = sp_v(S, sg ? Sp_SDiv : Sp_UDiv, T, 2, a, b, 0);
         else if (i->op == O_REM && sg) b = sp_v(S, Sp_ISub, T, 2, a, sp_v(S, Sp_IMul, T, 2, sp_v(S, Sp_SDiv, T, 2, a, b, 0), b, 0), 0); /* Vulkan does not define SRem for negative numbers */
         else b = sp_v(S, i->op == O_REM ? Sp_UMod : i->op == O_SHR ? (sg ? Sp_ShiftRightArithmetic : Sp_ShiftRightLogical) : iop[i->op], T, 2, a, b, 0);
@@ -502,7 +508,7 @@ static void set_add(Spv *S, Set *s, int x) {
     s->v = v;
 }
 
-static void sp_blocks(Spv *S) {
+static void sp_blocks(Spv *S) { /* nreach is negative if there is a loop that sp_oneway has to change first */
     CC *C = S->C;
     Func *f = S->f;
     int *lab = cc_alloc(C, (size_t)(f->nlabel + 1) * sizeof *lab), i, j, n = 0, open = 0, *stack, *it, sp = 0;
@@ -566,7 +572,7 @@ static void sp_blocks(Spv *S) {
                 x = pred[e][0];
                 if (S->b[x].rpo < i) { S->b[h].npred++; continue; }
                 for (j = x; j != h && S->b[j].rpo > i; j = S->b[j].idom) {}
-                if (j != h) { S->nreach = -S->nreach; return; } /* a loop that can be entered in two places */
+                if (j != h) { S->nreach = -S->nreach; S->bad = h; return; } /* a loop that can be entered in two places */
                 S->b[h].loop = h;
                 work[w++] = x;
             }
@@ -718,36 +724,61 @@ static Set sp_tree(Spv *S, int x) { /* block x and all that is placed under it; 
     return s;
 }
 
-static void sp_dispatch(Spv *S) { /* for loops that a goto enters in the middle: one loop that runs block esc each time */
-    uint32_t top = S->next++, first = S->next++, merge = S->next++, cont = S->next++;
-    int i, j;
-    sw_op(&S->body, Sp_Store, 2, S->esc, sp_u32(S, 0));
-    sp_branch(S, top);
-    sp_label(S, top);
-    sw_op(&S->body, Sp_LoopMerge, 3, merge, cont, 0);
-    sp_branch(S, first);
-    sp_label(S, first);
-    for (i = 0; i < S->nreach; i++) {
-        BB *b = &S->b[S->order[i]];
-        uint32_t c = sp_isnext(S, S->order[i]), a = S->next++, m = S->next++;
-        sw_op(&S->body, Sp_SelectionMerge, 2, m, 0);
-        sw_op(&S->body, Sp_BranchConditional, 3, c, a, m);
-        sp_label(S, a);
-        for (j = b->from; j < b->to; j++) sp_ins(S, &S->f->ins[j]);
-        if (b->s[0] < 0) sw_op(&S->body, Sp_Return, 0);
-        else {
-            uint32_t to = sp_u32(S, (uint32_t)b->s[0]);
-            if (b->cond) to = sp_v(S, Sp_Select, U32T, 3, sp_test(S, b->cond), to, sp_u32(S, (uint32_t)b->s[1]));
-            sw_op(&S->body, Sp_Store, 2, S->esc, to);
-            sp_branch(S, cont);
-        }
-        sp_label(S, m);
+/* A goto can enter a loop in more than one place (S->bad is a block where that shows). Gives such a loop one entrance: a
+   new block that all jumps to the old ones go to, with the number of the place in a register. Only this loop changes, so
+   the work-items still meet again after it, which a barrier needs. */
+static void sp_oneway(Spv *S) {
+    CC *C = S->C;
+    Func *f = S->f, *g = cc_alloc(C, sizeof *g);
+    int n = -S->nreach, i, j, k, x, y, again, ne = 0, sel, hub, ntramp = 0;
+    uint8_t *in = cc_alloc(C, (size_t)S->nb + 1); /* 1: reached from the bad block, 2: leads to it, both: in the loop; 4: a loop around it begins here */
+    int *to = cc_alloc(C, (size_t)(f->nlabel + 1) * sizeof *to), *ent = cc_alloc(C, (size_t)(S->nb + 1) * sizeof *ent), (*tramp)[2] = cc_alloc(C, (size_t)(f->nins + 1) * sizeof *tramp);
+    Ins z;
+    for (x = S->bad; x != S->order[0]; ) { x = S->b[x].idom; in[x] = 4; }
+    in[S->bad] = 3;
+    do {
+        again = 0;
+        for (i = 0; i < n; i++) if (in[x = S->order[i]] & 1) for (j = 0; j < 2; j++) if ((y = S->b[x].s[j]) >= 0 && !(in[y] & 5)) { in[y] |= 1; again = 1; }
+        for (i = n; i-- > 0; ) if (!(in[x = S->order[i]] & 6)) for (j = 0; j < 2; j++) if ((y = S->b[x].s[j]) >= 0 && in[y] & 2 && !(in[x] & 2)) { in[x] |= 2; again = 1; }
+    } while (again);
+    for (i = 0; i < n; i++) if (in[x = S->order[i]] != 3) for (j = 0; j < 2; j++) if ((y = S->b[x].s[j]) >= 0 && in[y] == 3 && !ent[y]) ent[y] = ++ne;
+    for (x = 0; x < S->nb; x++) if (ent[x]) for (i = S->b[x].from; i-- > 0 && f->ins[i].op == I_LABEL; ) to[f->ins[i].u.i] = ent[x];
+    *g = *f;
+    g->ins = cc_alloc(C, (size_t)(4 * f->nins + 3 * ne + 8) * sizeof *g->ins); /* enough: see below */
+    g->nins = 0;
+    g->reg = cc_alloc(C, (size_t)(f->nreg + 2 * ne + 1));
+    memcpy(g->reg, f->reg, (size_t)f->nreg);
+    g->creg = f->nreg + 2 * ne + 1;
+    sel = g->nreg; hub = f->nlabel + ne + 1;
+    g->nlabel = hub + 1;
+    g->reg[g->nreg++] = I32;
+#define PUT(o, dd, aa, bb, v) (memset(&z, 0, sizeof z), z.op = (o), z.ty = z.mt = I32, z.d = (dd), z.a = (aa), z.b = (bb), z.u.i = (v), g->ins[g->nins++] = z)
+#define ENTER(k) (PUT(I_ICONST, sel, 0, 0, k), PUT(I_JMP, 0, 0, 0, hub))
+    for (i = 0; i < f->nins; i++) {
+        Ins *p = &f->ins[i];
+        k = p->op == I_LABEL || p->op == I_JMP || p->op == I_BR || p->op == I_BRZ ? to[p->u.i] : 0;
+        if (k && p->op == I_LABEL) {
+            if (!i || p[-1].op != I_LABEL) ENTER(k); /* for the block above */
+            g->ins[g->nins++] = *p;
+            if (i + 1 == f->nins || p[1].op != I_LABEL) PUT(I_LABEL, 0, 0, 0, f->nlabel + k);
+        } else if (k && p->op == I_JMP) ENTER(k);
+        else if (k) { z = *p; z.u.i = tramp[ntramp][0] = g->nlabel++; tramp[ntramp++][1] = k; g->ins[g->nins++] = z; }
+        else g->ins[g->nins++] = *p;
     }
-    sw_op(&S->body, Sp_Unreachable, 0);
-    sp_label(S, cont);
-    sp_branch(S, top);
-    sp_label(S, merge);
-    sw_op(&S->body, Sp_Unreachable, 0);
+    PUT(I_RET, 0, 0, 0, 0);
+    for (i = 0; i < ntramp; i++) { PUT(I_LABEL, 0, 0, 0, tramp[i][0]); ENTER(tramp[i][1]); }
+    PUT(I_LABEL, 0, 0, 0, hub);
+    for (k = 1; k < ne; k++) {
+        int c = g->nreg++, t = g->nreg++;
+        g->reg[c] = g->reg[t] = I32;
+        PUT(I_ICONST, c, 0, 0, k);
+        PUT(O_EQ, t, sel, c, 0);
+        PUT(I_BR, 0, t, 0, f->nlabel + k);
+    }
+    PUT(I_JMP, 0, 0, 0, f->nlabel + ne);
+#undef ENTER
+#undef PUT
+    S->f = g;
 }
 
 /* ---- registers and private memory ---- */
@@ -790,6 +821,8 @@ static void sp_registers(Spv *S) {
         if (p->op == I_ICONST || p->op == I_LOCAL) v = p->u.i;
         else if (p->op == I_SLOT) v = S->own[p->u.i] ? 0 : S->slotat[p->u.i];
         else if ((p->op == O_ADD || p->op == O_MUL) && p->mt < F32 && S->konst[p->a] && S->konst[p->b]) v = p->op == O_ADD ? (int64_t)((uint64_t)a + (uint64_t)b) : (int64_t)((uint64_t)a * (uint64_t)b);
+        else if (p->op == O_AND && S->konst[p->a] && S->konst[p->b]) v = a & b;
+        else if (p->op == I_CVT && p->ty < F32 && p->mt < F32 && S->konst[p->a]) v = p->mt == U32 ? (int64_t)(uint32_t)a : a;
         else if (p->op == I_MOV && p->ty < F32 && S->konst[p->a]) v = a;
         else continue;
         if (f->reg[p->d] == I32) v = (int32_t)v;
@@ -847,6 +880,7 @@ int rh_emit_spirv(rh_Module *m, int kernel, const rh_SpvTarget *t, rh_Spirv *out
     memset(out, 0, sizeof *out);
     S->C = C; S->t = t; S->k = &m->kernel[kernel]; S->f = C->fnv[S->k->fn];
     glob_place(C);
+    for (sp_blocks(S); S->nreach < 0; sp_blocks(S)) sp_oneway(S);
     n = (size_t)S->f->nreg;
 #define ARR(p, n) (p) = cc_alloc(C, (size_t)(n) * sizeof *(p))
     ARR(S->konst, n); ARR(S->val, n); ARR(S->bval, n); ARR(S->reg, n); ARR(S->kval, n); ARR(S->stamp, n); ARR(S->slotof, n);
@@ -862,13 +896,10 @@ int rh_emit_spirv(rh_Module *m, int kernel, const rh_SpvTarget *t, rh_Spirv *out
     S->argpush = i <= t->maxpush;
     S->push = sp_outer(S, SC_PUSH, sp_block(S, U32T, sp_u32(S, (uint32_t)(S->argpush ? i : (int)sizeof(rh_Push)) / 4), 4));
     S->esc = sp_variable(S, U32T);
-    sp_blocks(S);
-    i = S->nreach < 0;
-    if (i) S->nreach = -S->nreach;
     sp_registers(S);
     entry = S->next++;
     S->now = 1;
-    if (i) sp_dispatch(S); else sp_tree(S, 0);
+    sp_tree(S, 0);
     voidt = sp_def(S, Sp_TypeVoid, 0, 0, 0, 0, 0);
     none = sp_u32(S, 0);
     fn = sp_def(S, Sp_TypeFunction, 0, 1, voidt, 0, 0);
@@ -893,7 +924,7 @@ int rh_emit_spirv(rh_Module *m, int kernel, const rh_SpvTarget *t, rh_Spirv *out
     for (i = 0; i < S->nface; i++) sw(&w, S->face[i]);
     sw_op(&w, Sp_ExecutionModeId, 5, S->main, 38, S->main + 1, S->main + 2, S->main + 3);
     for (i = 0; i < 2; i++) if (i ? S->f64 : S->f32) {
-        if (i ? t->denorm64 : t->denorm32) sw_op(&w, Sp_ExecutionMode, 3, S->main, 4459, 32 << i);
+        if ((i ? S->f64 : S->f32) && (i ? t->denorm64 : t->denorm32)) sw_op(&w, Sp_ExecutionMode, 3, S->main, 4459, 32 << i);
         if (t->strict) sw_op(&w, Sp_ExecutionModeId, 4, S->main, 6028, i ? S->f64 : S->f32, none); /* no liberties */
         else if (t->nan) sw_op(&w, Sp_ExecutionMode, 3, S->main, 4461, 32 << i);
         if (t->rte) sw_op(&w, Sp_ExecutionMode, 3, S->main, 4462, 32 << i);

@@ -1,6 +1,7 @@
 /* Declarations shared by the parts of the compiler. They are all included by
    cc.c, so that everything but the interface in rhcc.h is static. */
 #include "rhcc.h"
+#include <float.h>
 #include <math.h>
 #include <setjmp.h>
 #include <stdarg.h>
@@ -38,7 +39,7 @@ struct Tok {
     const char *at;    /* where in the file, for messages */
     Hide *hide;
     int len, line;     /* line: as changed by #line */
-    uint8_t k, bol, sp;
+    uint8_t k, bol, sp, pack; /* pack: #pragma pack where it stands, in C++ */
 };
 
 struct Macro {
@@ -54,9 +55,9 @@ struct Macro {
     X(uchar) X(ushort) X(uint) X(ulong) \
     X(struct) X(union) X(enum) X(typedef) X(extern) X(static) X(auto) X(register) X(inline) \
     X(const) X(volatile) X(restrict) X(global) X(local) X(constant) X(private) X(kernel) \
-    X(read_only) X(write_only) X(read_write) X(thread_local) X(typeof) X(alignas) X(attribute) \
+    X(read_only) X(write_only) X(read_write) X(thread_local) X(typeof) X(alignas) X(atomic) X(int128) X(complex) X(auto_type) X(attribute) \
     X(if) X(else) X(while) X(do) X(for) X(switch) X(case) X(default) X(break) X(continue) X(goto) X(return) \
-    X(sizeof) X(alignof) X(vec_step) X(static_assert) X(generic) X(asm) X(vector) /* vector: uchar4 and so on */
+    X(sizeof) X(alignof) X(vec_step) X(static_assert) X(generic) X(asm) X(real) X(imag) X(label) X(vector) /* vector: uchar4 and so on */
 #define X(k) K_##k,
 enum { K_NONE, KEYWORDS(X) K_END };
 #undef X
@@ -69,7 +70,7 @@ struct Ident {
     Macro *mac;
     Sym *sym;            /* variable, function, typedef or enumerator */
     Type *tag;
-    Sym *label;
+    Sym *label;          /* a label of the block: __label__ */
     int builtin;         /* index into builtins + 1 */
     char s[1];
 };
@@ -77,20 +78,28 @@ struct Ident {
 /* ---- types ---- */
 
 enum { VOID, BOOL, CHAR, UCHAR, SHORT, USHORT, INT, UINT, LONG, ULONG, HALF, FLOAT, DOUBLE,
-       PTR, ARRAY, FUNC, STRUCT, VEC, LDBL /* long double: only declared, never calculated with */ };
-enum { Q_CONST = 1, Q_VOLATILE = 2, Q_RESTRICT = 4 };
+       PTR, ARRAY, FUNC, STRUCT, VEC,
+       LDBL, INT128, UINT128, CPLX /* host programs only: long double, __int128, _Complex of base; see gen_wide.c */ };
+enum { Q_CONST = 1, Q_VOLATILE = 2, Q_RESTRICT = 4, Q_ATOMIC = 8 };
 
-typedef struct Field { struct Field *next; Ident *name; Type *ty; int64_t off; Tok *tok; int bits, pos, isbit; } Field; /* bits from bit pos on, if isbit */
-typedef struct { Field *fields; int64_t size; int align, complete, isunion, packed; Ident *tag; } Rec;
+typedef struct Field { struct Field *next; Ident *name; Type *ty; int64_t off; Tok *tok; int bits, pos, isbit, packed; } Field; /* bits from bit pos on, if isbit; 2: not inside of one number of its type */
+typedef struct { Field *fields; int64_t size; int align, complete, isunion, packed; Ident *tag; struct Class *cx; } Rec; /* cx: C++ */
+typedef struct { struct TArg *v; int n; } TArgs; /* C++: the arguments of a template */
 
 struct Type {
     uint8_t kind, q, as;
     int align;      /* set by an attribute, or 0 */
     int64_t len;    /* arrays: -1 if not known yet; vectors: lanes */
+    Node *vsize;    /* arrays whose size is known when the program runs: the bytes; len is -1 */
     Type *base;     /* element, pointee, or result */
     Rec *rec;
     Field *params;  /* functions */
     int variadic;       /* 2: "()", which says nothing */
+    /* C++, see cxx/cxx.h */
+    uint8_t cx, nothrow; /* cx: XT_..; nothrow: 1, or 2 if the tokens from x on say so */
+    Type *cls;
+    void *x, *y;
+    TArgs args;
 };
 
 /* ---- syntax trees ---- */
@@ -105,7 +114,8 @@ enum {
     N_ICONST = 32, N_FCONST, N_STR, N_VAR, N_DEREF, N_MEMBER, N_SWZ, N_ADDR, N_CAST, N_SPLAT, N_BIN, N_UN, N_LNOT,
     N_LAND, N_LOR, N_COND, N_ASSIGN, N_ASGOP, N_INCDEC, N_COMMA, N_CALL, N_BUILTIN, N_VECLIT, N_COMPLIT,
     N_PADD, N_PDIFF, N_DECAY, N_BITS, N_CONVERT, N_ZERO, N_FUNC, N_VASTART, N_VAARG, N_BLOCK, N_TRAP,
-    S_EXPR, S_IF, S_LOOP, S_SWITCH, S_CASE, S_BREAK, S_CONTINUE, S_GOTO, S_LABEL, S_RETURN, S_BLOCK, S_DECL
+    N_ATOMIC, N_CPLX, N_LABADDR, N_ALLOCA, N_FRAMEADDR, N_CONSTP,
+    S_EXPR, S_IF, S_LOOP, S_SWITCH, S_CASE, S_BREAK, S_CONTINUE, S_GOTO, S_LABEL, S_RETURN, S_BLOCK, S_DECL, S_ASM
 };
 
 struct Node {
@@ -118,29 +128,39 @@ struct Node {
     Node *a, *b, *c, *d;
     Node *next;           /* in lists of arguments and statements */
     Sym *sym;
-    int64_t i;
-    double f;
+    int64_t i, hi;        /* hi: the upper half of an __int128; the last value of a range of cases */
+    long double f;
     int bits, pos;        /* N_MEMBER: a bit-field */
     int label;            /* S_CASE, during code generation */
+    Sym *vla;             /* statements: the last array of variable size that exists there */
+    struct Asm *as;       /* S_ASM */
+    /* C++ */
+    uint8_t cat;          /* 1: an lvalue, 2: an expiring value, 0: C's rules or a new value */
+    Type *dty;            /* names: the type in the declaration */
+    void *x;
 };
 
 /* Initial values, flattened: one scalar, vector or structure at an offset. */
-typedef struct Init { struct Init *next; int64_t off; Type *ty; Node *n; int bits, pos; } Init;
+typedef struct Init { struct Init *next; int64_t off; Type *ty; Node *n; int bits, pos, split; } Init; /* split: a bit-field as in Field.isbit 2 */
 
-typedef struct { int64_t off; int global; int64_t add; } Reloc;
+typedef struct { int64_t off; int global; int64_t add; int minus, size, pc; } Reloc; /* minus: the address of this global + 1 is subtracted; size: of the number then; pc: the distance from here, 2 in the same section, 3 to this very function */
 typedef struct {
     int64_t size; int align, isstr; char *data; Reloc *rel; int nrel, crel, used, out; int64_t at;
     /* host programs */
     const char *name;     /* NULL: none that others can see */
     uint8_t isfunc, def, isstatic, hidden, tls, readonly, weak;
+    const char *section, *alias;
+    int isvar;            /* OpenCL: a variable at at in the block of variables, not a constant */
+    int label;            /* of the function fn: the address of a label */
     int sym;              /* in the object file */
     struct Sym *fn;
 } Global;
 
 enum { SY_VAR, SY_FUNC, SY_TYPEDEF, SY_ENUM, SY_LABEL };
 struct Sym {
-    uint8_t kind, isglobal, isstatic, isextern, isparam, addrtaken, iskernel, busy, prelude, istls, hidden, weak, queued, isinline, external, defined, tentative;
-    const char *asmname;
+    uint8_t kind, isglobal, isstatic, isextern, isparam, addrtaken, iskernel, busy, prelude, istls, hidden, weak, queued, isinline, external, defined, tentative, noinline, small, hasvla, hasalloca, start, end, isvla, knr;
+    int access;          /* parameters that are images: K_read_only and so on, or 0 */
+    const char *asmname, *section, *alias;
     Ident *name;
     Type *ty;
     Tok *tok;
@@ -151,19 +171,29 @@ struct Sym {
     int hasinit;
     int global;          /* index + 1 */
     int reg, slot;       /* while generating code */
+    int kern;            /* SPIR-V: a __local variable outside of functions; the last kernel that has a place for it, or -1; else 0 */
     /* functions */
     Sym *params;
     Node *body;
     Sym *labels;
     int reqd[3], hint[3];
     const char *attrs;
+    /* C++ */
+    struct Decl *cxd;    /* its declaration */
+    uint8_t externc_;    /* extern "C" */
+    uint8_t life;        /* a variable with a declaration, not a temporary object */
+    uint8_t sret;        /* returns its first argument, where it made its result */
+    Sym *vtt;            /* constructors for base classes: the parameter after "this" */
+    Sym *fwd;            /* the object is made in this variable instead */
+    Sym *outer; Node *dtor; /* the variable before it that has a destructor; what destroys this one */
+    Sym *flag;           /* a temporary object that is only made sometimes, but stays: an int that says so */
 };
 
 /* ---- IR: a list of instructions per kernel, over typed registers ---- */
 
 /* Registers are I32, I64, F32 or F64. Smaller integers are kept extended to 32
    bits by their own signedness. The unsigned types only choose the operation. */
-enum { TNONE, I8, U8, I16, U16, I32, U32, I64, U64, F32, F64 };
+enum { TNONE, I8, U8, I16, U16, I32, U32, I64, U64, F32, F64, F80, V128 /* the last two are only in memory: I_X87 and places of the C ABI */ };
 
 enum { /* after O_NOT; d is the result, a b c the operands */
     I_LABEL = 32, I_JMP, I_BR, I_BRZ, I_RET,   /* imm: the label */
@@ -184,10 +214,15 @@ enum { /* after O_NOT; d is the result, a b c the operands */
     I_ENTRY,                                   /* call[0]: where the arguments arrive */
     I_TRAP,
     I_CALL,                                    /* imm: index of the Call */
+    I_ALLOCA, I_SETSP,                         /* d: the address of a new bytes on the stack; the stack pointer is a, or that at the entry */
+    I_X87,                                     /* on long doubles in memory: a op b to c, see gen_wide.c */
+    I_ADDC, I_SUBC,                            /* 1 if a + b, a - b carry; c: a carry that is added, or 0 */
+    I_ASM, I_IJMP, I_FADDR,                    /* imm: index of the Asm; to the address a of a label; the frame (0) or return address (1) */
+    I_EDGE,                                    /* C++: the call before it may throw and continue at the label imm */
     I_FRAME                                    /* address: imm bytes into the registers saved at the entry, or 1 << 20 and more into the arguments on the stack */
 };
 enum { CX_LID, CX_GROUP = 3, CX_LSIZE = 6, CX_NGROUPS = 9, CX_OFFSET = 12, CX_DIM = 15, CX_PRINTF };
-enum { AT_ADD, AT_SUB, AT_XCHG, AT_CAS, AT_MIN, AT_MAX, AT_AND, AT_OR, AT_XOR };
+enum { AT_ADD, AT_SUB, AT_XCHG, AT_CAS, AT_MIN, AT_MAX, AT_AND, AT_OR, AT_XOR, AT_NAND, AT_LOAD, AT_STORE, AT_CMPXCHG, AT_FENCE /* the last four only in the syntax tree */ };
 
 typedef struct {
     uint8_t op, ty, mt, as, sub, vol;
@@ -199,7 +234,14 @@ typedef struct { int64_t size; int align; } Slot;
 /* Where the C ABI wants a value: 0 to 5 general registers for arguments, 16 to 23 xmm registers, 32 and more
    an offset on the stack + 32. For results 0 is rax, 1 rdx, 16 xmm0, 17 xmm1. */
 typedef struct { int r, at; uint8_t ty; } Place;
-typedef struct { Place *arg; int narg, nres, fn, global, nfp; int64_t stack; Place res[2]; } Call; /* fn: a register, or 0 and global + 1 */
+typedef struct { Place *arg; int narg, nres, fn, global, nfp; int64_t stack; Place res[2]; int x87[2]; int pad, act; uint8_t mode, landing; } Call; /* fn: a register, or 0 and global + 1; x87: where to store long doubles that come back in st(0) and st(1) */
+/* C++: pad: the label where an exception from it goes, act: what may catch it; mode: 1 it may throw, 2 and then the
+   program ends; landing: no call, but what the registers have when an exception arrives */
+/* asm("template" : outputs : inputs : clobbers). r: a register of the IR with the value, or the address for 'm'. */
+typedef struct { const char *con, *name; Node *n; int r, in, out, kind, ty, tie, hw, sz, early, low; int64_t i; int glob; } AsmOp;
+/* kind: 'r', 'x', 'm', 'i', or 'M' for one that is where its tie is; in: the value before, for "+"; tie: an operand that has
+   to be in the same place + 1; hw: the register it wants, or -1; early: written before all inputs are read; low: rax to rdx only */
+typedef struct Asm { const char *text; AsmOp *op; int nop, nout; unsigned clob; } Asm;
 typedef struct {
     const char *name;
     Ins *ins; int nins, cins;
@@ -207,8 +249,13 @@ typedef struct {
     Slot *slot; int nslot, cslot;
     int nlabel;
     Call *call; int ncall, ccall;   /* host programs */
-    Place ret[2]; int nret;
+    Place ret[2]; int nret, x87[2];
+    Asm **as; int nas, cas;
+    int *taken; int ntaken, ctaken; /* labels whose address is used: pairs of label and global */
+    int tuser;                      /* those from here on belong to the program, the others to switches; see op_ijmp */
+    int npin;                       /* in opt.c */
     int variadic, global;           /* global: index + 1 */
+    int lsda, ehp, ehs, *ehty, nehty, cehty, *act, nact, cact; /* C++: see gen_cxx.c */
     int vagp, vafp, vastack;        /* the places taken by the arguments before "..." */
 } Func;
 
@@ -234,7 +281,16 @@ typedef struct {
 enum { MATH(X) M_END };
 #undef X
 
+/* the kinds of N_BUILTIN */
+enum {
+    B_NONE, B_ELEM,  /* works on every lane alone */
+    B_GEOM, B_WI, B_BARRIER, B_FENCE, B_NAN, B_ANY, B_ALL, B_VLOAD, B_VSTORE, B_VLOADH, B_VSTOREH, B_ATOMIC, B_ATOMIC2, /* that of OpenCL C 2.0 */
+    B_COPY, B_SCOPY, B_WAIT, B_PREFETCH, B_PRINTF, B_IMAGE, B_GROUP, B_SUBGROUP, B_SHUFFLE, B_SHUFFLE2, B_CONVERT, B_AS
+};
+
 /* ---- the compiler ---- */
+
+typedef struct SavedMacro { struct SavedMacro *next; Ident *id; Macro *mac; } SavedMacro;
 
 typedef struct Chunk { struct Chunk *next; } Chunk;
 typedef struct Bind { int kind; Ident *id; void *old; } Bind; /* kind 0 symbol, 1 tag */
@@ -258,20 +314,32 @@ struct CC {
     Tok *in;                            /* tokens still to be expanded */
     int *ifs; int nifs, cifs;           /* states of open #if groups */
     struct Inc { File *f; int nifs; } inc[64]; int ninc;
+    struct SavedMacro *saved;           /* #pragma push_macro */
+    int pack, packs[32], npacks;        /* #pragma pack: the most that a member is aligned to, or 0 */
     int inprelude;
     int host;                           /* C for this computer, not OpenCL C */
     int nofuse, nocontract;  /* no x * y + z in one step: in our own functions; in the program */
+    struct Attr *preattr;               /* attributes read before a declaration */
     void *sattr;                        /* where pd_specs leaves attributes */
 
     /* parser */
     Tok *t;
-    Type *base[LDBL + 1], *t_size, *t_str;
+    struct Cxx *cx; jmp_buf *soft;      /* C++: its parser; where errors are caught that only mean "does not fit" */
+    Type *base[UINT128 + 1], *t_size, *t_str;
     Bind *bind; int nbind, cbind, scope;  /* scope: where the names of the block begin */
     Sym *fn;                            /* the function being parsed */
     Sym *funcs, **funcend;
     int inloop, inswitch;
+    int access;                         /* read_only and so on: the last one that was read, K_.. */
+    Node **vlapre; int inproto;         /* where declarations of hidden variables go, or NULL */
+    Sym *vlasp;                         /* the last array of variable size of the block */
     Node *sw; Type *swty;
-    Global *glob; int nglob, cglob;
+    Global *glob; int nglob, cglob; int64_t ndata; /* ndata: bytes in all, for kernels */
+    int64_t varsize;                    /* bytes of the program-scope variables */
+    int hidden;                         /* where the hidden arguments of the kernel are */
+    int subgroups;                      /* the kernel uses them */
+    int spirv;                          /* the source was made by read_spirv.c */
+    int groupmem;                       /* local memory for the functions of group.cl, + 1 */
     rh_Str *str; int nstr, cstr;
     Sym **todo; int ntodo, ctodo;       /* functions of the host to generate */
     Sym *externs;                       /* functions of all sources, for linking */
@@ -279,9 +347,14 @@ struct CC {
     /* code generation */
     Func *f;
     rh_Kernel *k;
-    int brk, cont, retlab, retreg;
+    int brk, cont, retlab, retreg, hasvla; /* hasvla: the function being generated gives back memory of the stack */
     Type *retty;
     int localsize, barrier, printfs, depth;
+    struct Eh *eh, *brkeh, *conteh, *reteh; /* C++, gen_cxx.c: what to do at the end of blocks */
+    int cxsrc; /* the file is C++ */
+    int cond, cleancond, basevar; /* basevar: the constructor or destructor is that for base classes */
+    Ins *cold; int ncold, ccold;
+    int *word, nword, cword, cie[2];
 
     Func **fnv; int nfn, cfn;
     rh_Kernel *kern; int nkern, ckern;
@@ -293,3 +366,5 @@ static void cc_warn(CC *C, Tok *t, const char *fmt, ...);
 #define NEW(C, T) ((T *)cc_alloc((C), sizeof(T)))
 #define GROW(p, n, cap) ((n) < (cap) ? (void)0 : (void)((p) = cc_grow((p), &(cap), sizeof *(p))))
 #define ALIGN(x, a) (((x) + (a) - 1) / (a) * (a))
+/* the operations of C++, see cxx/cxx.h */
+enum { G_OBJ = 100, G_CLEAN, G_GUARD, G_THROW, G_VARIANT, G_TRY = 120 };

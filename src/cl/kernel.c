@@ -54,6 +54,8 @@ API(cl_int, clReleaseKernel, (cl_kernel k)) {
     p = k->prog;
     k->magic = 0;
     pthread_mutex_destroy(&k->lock);
+    while (k->nsvm) rhea_clReleaseMemObject(k->svm[--k->nsvm]);
+    free(k->svm);
     free(k->arg); free(k->block); free(k);
     atomic_fetch_sub(&p->kernels, 1);
     return rhea_clReleaseProgram(p);
@@ -66,6 +68,7 @@ API(cl_kernel, clCloneKernel, (cl_kernel s, cl_int *err)) {
     pthread_mutex_lock(&s->lock);
     memcpy(k->arg, s->arg, (size_t)s->k->nparam * sizeof *k->arg);
     memcpy(k->block, s->block, (size_t)s->k->argsize);
+    if (s->nsvm && (k->svm = calloc(s->nsvm, sizeof *k->svm)) != NULL) for (; k->nsvm < s->nsvm; k->nsvm++) { k->svm[k->nsvm] = s->svm[k->nsvm]; rhea_clRetainMemObject(k->svm[k->nsvm]); }
     pthread_mutex_unlock(&s->lock);
     if (err) *err = CL_SUCCESS;
     return k;
@@ -74,6 +77,7 @@ API(cl_kernel, clCloneKernel, (cl_kernel s, cl_int *err)) {
 API(cl_int, clSetKernelArg, (cl_kernel k, cl_uint i, size_t size, const void *v)) {
     const rh_Param *p;
     cl_mem m;
+    uint32_t bits;
     if (!ISOBJ(k, MAGIC_KERNEL)) return CL_INVALID_KERNEL;
     if (i >= (cl_uint)k->k->nparam) return CL_INVALID_ARG_INDEX;
     p = &k->k->param[i];
@@ -85,12 +89,27 @@ API(cl_int, clSetKernelArg, (cl_kernel k, cl_uint i, size_t size, const void *v)
         m = v ? *(const cl_mem *)v : NULL;
         if (m && !ISOBJ(m, MAGIC_MEM)) return CL_INVALID_MEM_OBJECT;
         if (m && m->ctx != k->prog->ctx) return CL_INVALID_MEM_OBJECT;
+        if (!m != !v && p->image) return CL_INVALID_MEM_OBJECT;
+        if (p->image) {
+            static const cl_mem_object_type t[] = {CL_MEM_OBJECT_IMAGE1D, CL_MEM_OBJECT_IMAGE1D_ARRAY, CL_MEM_OBJECT_IMAGE1D_BUFFER, CL_MEM_OBJECT_IMAGE2D, CL_MEM_OBJECT_IMAGE2D_ARRAY, CL_MEM_OBJECT_IMAGE2D, CL_MEM_OBJECT_IMAGE2D_ARRAY, CL_MEM_OBJECT_IMAGE3D};
+            if (!m || !m->img || m->img->type != t[p->image - 1]) return CL_INVALID_MEM_OBJECT;
+            if ((m->flags & CL_MEM_WRITE_ONLY && p->access != 2) || (m->flags & CL_MEM_READ_ONLY && p->access != 1)) return CL_INVALID_ARG_VALUE;
+        } else if (m && m->img) return CL_INVALID_MEM_OBJECT;
+    } else if (p->sampler) {
+        cl_sampler s;
+        if (size != sizeof s) return CL_INVALID_ARG_SIZE;
+        if (!v) return CL_INVALID_SAMPLER;
+        memcpy(&s, v, sizeof s);
+        if (!ISOBJ(s, MAGIC_SAMPLER)) return CL_INVALID_SAMPLER;
+        bits = smp_bits(s);
+        v = &bits; size = sizeof bits;
     } else {
         if (!v) return CL_INVALID_ARG_VALUE;
         if (size != (size_t)p->size) return CL_INVALID_ARG_SIZE;
     }
     pthread_mutex_lock(&k->lock);
     k->arg[i].set = 1;
+    k->arg[i].off = 0;
     if (p->isptr && p->as == RH_LOCAL) k->arg[i].local = size;
     else if (p->isptr) k->arg[i].mem = v ? *(const cl_mem *)v : NULL;
     else memcpy(k->block + p->off, v, size);
@@ -121,12 +140,15 @@ API(cl_int, clGetKernelArgInfo, (cl_kernel k, cl_uint i, cl_kernel_arg_info what
         static const cl_kernel_arg_address_qualifier q[] = {CL_KERNEL_ARG_ADDRESS_PRIVATE, CL_KERNEL_ARG_ADDRESS_GLOBAL, CL_KERNEL_ARG_ADDRESS_LOCAL, CL_KERNEL_ARG_ADDRESS_CONSTANT};
         INFO(cl_kernel_arg_address_qualifier, q[p->isptr ? p->as : 0]);
     }
-    case CL_KERNEL_ARG_ACCESS_QUALIFIER: INFO(cl_kernel_arg_access_qualifier, CL_KERNEL_ARG_ACCESS_NONE);
+    case CL_KERNEL_ARG_ACCESS_QUALIFIER: {
+        static const cl_kernel_arg_access_qualifier q[] = {CL_KERNEL_ARG_ACCESS_NONE, CL_KERNEL_ARG_ACCESS_READ_ONLY, CL_KERNEL_ARG_ACCESS_WRITE_ONLY, CL_KERNEL_ARG_ACCESS_READ_WRITE};
+        INFO(cl_kernel_arg_access_qualifier, q[p->access]);
+    }
     case CL_KERNEL_ARG_TYPE_NAME: INFOS(p->type);
     case CL_KERNEL_ARG_NAME: INFOS(p->name);
     case CL_KERNEL_ARG_TYPE_QUALIFIER: {
         cl_kernel_arg_type_qualifier q = CL_KERNEL_ARG_TYPE_NONE;
-        if (p->isptr) {
+        if (p->isptr && !p->image) {
             if (p->isconst || p->as == RH_CONSTANT) q |= CL_KERNEL_ARG_TYPE_CONST;
             if (p->isvolatile) q |= CL_KERNEL_ARG_TYPE_VOLATILE;
             if (p->isrestrict) q |= CL_KERNEL_ARG_TYPE_RESTRICT;
@@ -135,6 +157,11 @@ API(cl_int, clGetKernelArgInfo, (cl_kernel k, cl_uint i, cl_kernel_arg_info what
     }
     }
     return CL_INVALID_VALUE;
+}
+
+static size_t kern_maxgroup(cl_kernel k, cl_device_id d, int x) { /* the largest work-group on the device, which is number x of the program */
+    size_t n = d->ops->maxgroup(d, k->prog->build[x].native, k->index[x]);
+    return k->k->subgroups && n > RH_SUBGROUP ? RH_SUBGROUP : n;
 }
 
 static size_t kern_local(cl_kernel k, size_t *off) { /* the local memory of a group; off: where each argument is */
@@ -154,7 +181,7 @@ API(cl_int, clGetKernelWorkGroupInfo, (cl_kernel k, cl_device_id d, cl_kernel_wo
     if (!d && k->prog->ndev == 1) d = k->prog->dev[0];
     if (!d || (x = prog_dev(k->prog, d)) < 0 || k->index[x] < 0) return CL_INVALID_DEVICE;
     switch (what) {
-    case CL_KERNEL_WORK_GROUP_SIZE: INFO(size_t, d->ops->maxgroup(d, k->prog->build[x].native, k->index[x]));
+    case CL_KERNEL_WORK_GROUP_SIZE: INFO(size_t, kern_maxgroup(k, d, x));
     case CL_KERNEL_COMPILE_WORK_GROUP_SIZE: {
         size_t v[3];
         int i;

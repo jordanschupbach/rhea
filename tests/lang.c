@@ -41,8 +41,9 @@ static const char src[] =
 "  h = (char16)(1, 2, 3, 4, (char4)(5), (char8)(7)); PUT(h.s3); PUT(h.s7); PUT(h.sF); w = convert_short8(h.lo) * (short8)100; PUT(w.s7);\n"
 "  PUT(vload4(1, out).x); vstore3((int3)(7, 8, 9), 20, out); PUT(shuffle(b, (uint4)(3, 2, 1, 0)).x); PUT(shuffle2(a, b, (uint4)(4, 5, 6, 7)).y);\n"
 "  PUT(as_int(1.0f)); PUT(as_uchar4(0x01020304).s0); PUT(select(a, b, (int4)(-1, 0, -1, 0)).x); PUT(sizeof(int3)); PUT(sizeof(char16)); PUT((-a).y);\n"
-"  a = b ? (int4)5 : b; PUT(a.x); a++; PUT(a.y); a = 3; PUT(a.z); PUT(vec_step(int3)); PUT(length((float2)(3, 4))); PUT(cross((float3)(1, 0, 0), (float3)(0, 1, 0)).z);\n"
+"  a = b ? (int4)5 : b; PUT(a.x); a++; PUT(a.y); a = 3; PUT(a.z); PUT(((char2)(-1, 0) ? (char)7 : (char)9).y); PUT(vec_step(int3)); PUT(length((float2)(3, 4))); PUT(cross((float3)(1, 0, 0), (float3)(0, 1, 0)).z);\n"
 "}\n"
+"kernel void a_name_that_is_longer_than_the_driver_of_a_gpu_may_like_it_abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij(global int *o) { volatile private int x[2]; x[0] = 1; x[1] = o[0]; o[0] = x[0] + x[1]; }\n"
 "kernel void ids(global uint *o) {\n"
 "  size_t i = (get_global_id(2) - get_global_offset(2)) * get_global_size(1) * get_global_size(0) + (get_global_id(1) - get_global_offset(1)) * get_global_size(0) + get_global_id(0) - get_global_offset(0);\n"
 "  o[i * 4] = get_local_id(0) + get_local_id(1) * 10 + get_local_id(2) * 100; o[i * 4 + 1] = get_group_id(0) + get_group_id(1) * 10 + get_group_id(2) * 100;\n"
@@ -121,7 +122,7 @@ static void t_structs(void) {
 }
 
 static void t_vectors(void) {
-    static const int want[] = {4, 1, 9, 6, 2, 3, 4, 3, 9, 2, 8, 30, -1, -1, 1, 0, 6, 9, 30, 6, 4, 5, 7, 500, 2, 1, 3, 0x3f800000, 4, 4, 16, 16, -2, 4, 4, 3, 4, 5, 1};
+    static const int want[] = {4, 1, 9, 6, 2, 3, 4, 3, 9, 2, 8, 30, -1, -1, 1, 0, 6, 9, 30, 6, 4, 5, 7, 500, 2, 1, 3, 0x3f800000, 4, 4, 16, 16, -2, 4, 4, 3, 9, 4, 5, 1};
     cl_kernel k = kernel(prog, "vectors");
     int out[128] = {0}, i3[8] = {0}, w[sizeof want / sizeof *want];
     float fv[8] = {0};

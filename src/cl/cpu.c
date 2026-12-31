@@ -1,12 +1,13 @@
-/* The CPU as a device. Kernels go through revise into machine code in memory,
-   and a pool of threads runs the work-groups. */
-#include "rcc.h"
+/* The CPU as a device. Kernels become machine code in memory, by emit_x64.c or,
+   for what that cannot do, as C for our own compiler. A pool of threads runs the
+   work-groups. */
+#include "load.c"
 #include <math.h>
 #include <sched.h>
 
 struct Work;
 struct NativeProgram {
-    RCC_State *rcc;
+    Loaded *code;           /* of the kernels in fn */
     void (**fn)(void *, char *);
     size_t *stack;          /* for one work-item of each kernel with barriers, otherwise 0 */
     struct Simd { int lanes, barriers; int (*fn)(struct Work *, char *, char *, uint64_t, uint32_t); size_t frame, size; void *code; } *simd; /* our own code, three for each kernel, made when it is needed; see SIMD_ */
@@ -150,7 +151,7 @@ static const struct Simd *simd_get(NativeProgram *p, int kernel, int kind) { /* 
     if (s->lanes) return NULL; /* tried before */
     s->lanes = kind == SIMD_ONE ? 1 : p->lanes;
     if (rh_emit_x64(p->mod, kernel, s->lanes, kind == SIMD_FULL, p->lanes == 8, (uint64_t)(uintptr_t)p->globals, &x)) {
-        if (getenv("RHEA_DEBUG")) fprintf(stderr, "rhea: kernel %s %s: %s\n", p->mod->kernel[kernel].name, kind == SIMD_ONE ? "needs revise" : "runs without SIMD", x.why);
+        if (getenv("RHEA_DEBUG")) fprintf(stderr, "rhea: kernel %s %s: %s\n", p->mod->kernel[kernel].name, kind == SIMD_ONE ? "becomes C" : "runs without SIMD", x.why);
         return NULL;
     }
     s->size = (x.n + 4095) & ~(size_t)4095;
@@ -338,21 +339,20 @@ static int cpu_run(cl_device_id d, Launch *l) {
 #define F2(X) X(pow) X(atan2) X(fmod) X(remainder) X(hypot) X(fmin) X(fmax) X(copysign) X(nextafter) X(fdim)
 #define F3(X) X(fma)
 
-static void cpu_symbols(RCC_State *S) {
+static void *cpu_symbol(const char *name) { /* a math function that compiled kernels call */
     union { void *p; float (*f1)(float); double (*d1)(double); float (*f2)(float, float); double (*d2)(double, double); float (*f3)(float, float, float); double (*d3)(double, double, double); } u;
-#define DEF1(n) u.f1 = n##f; RCC_define_symbol(S, #n "f", u.p); u.d1 = n; RCC_define_symbol(S, #n, u.p);
-#define DEF2(n) u.f2 = n##f; RCC_define_symbol(S, #n "f", u.p); u.d2 = n; RCC_define_symbol(S, #n, u.p);
-#define DEF3(n) u.f3 = n##f; RCC_define_symbol(S, #n "f", u.p); u.d3 = n; RCC_define_symbol(S, #n, u.p);
+#define DEF1(n) if (!strcmp(name, #n "f")) { u.f1 = n##f; return u.p; } if (!strcmp(name, #n)) { u.d1 = n; return u.p; }
+#define DEF2(n) if (!strcmp(name, #n "f")) { u.f2 = n##f; return u.p; } if (!strcmp(name, #n)) { u.d2 = n; return u.p; }
+#define DEF3(n) if (!strcmp(name, #n "f")) { u.f3 = n##f; return u.p; } if (!strcmp(name, #n)) { u.d3 = n; return u.p; }
     F1(DEF1) F2(DEF2) F3(DEF3)
+    return dlsym(RTLD_DEFAULT, name); /* memcpy and so on */
 }
-
-static void cpu_diag(void *user, const char *msg) { text_f(user, "%s\n", msg); }
 
 static void cpu_unbuild(cl_device_id d, NativeProgram *p) {
     int i;
     (void)d;
     if (!p) return;
-    if (p->rcc) RCC_delete(p->rcc);
+    unload(p->code);
     if (p->simd) for (i = 0; i < 3 * p->mod->nkernel; i++) if (p->simd[i].code) munmap(p->simd[i].code, p->simd[i].size);
     free(p->simd); free(p->globals); free(p->ns);
     free(p->fn); free(p->stack); free(p);
@@ -377,7 +377,9 @@ static int simd_build(NativeProgram *p, rh_Module *m, int single) { /* 0 if it c
 static int cpu_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *log) {
     NativeProgram *p = calloc(1, sizeof *p);
     union { void *p; void (*init)(void); void (*fn)(void *, char *); } u;
-    char *c;
+    const char *what = "code";
+    char *c, *obj, *msg = NULL;
+    size_t n;
     int i, bad;
     if (!p) return CL_OUT_OF_HOST_MEMORY;
     p->mod = m;
@@ -386,28 +388,26 @@ static int cpu_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *lo
     p->stack = calloc((size_t)m->nkernel + 1, sizeof *p->stack);
     p->ns = calloc((size_t)m->nkernel + 1, sizeof *p->ns);
     if (p->fn && p->stack && p->ns && d->simd && !simd_build(p, m, d->single)) { *out = p; return CL_SUCCESS; }
-    p->rcc = RCC_new();
-    if (!p->fn || !p->stack || !p->ns || !p->rcc) { cpu_unbuild(d, p); return CL_OUT_OF_HOST_MEMORY; }
+    if (!p->fn || !p->stack || !p->ns) { cpu_unbuild(d, p); return CL_OUT_OF_HOST_MEMORY; }
     for (i = 0; i < m->nkernel; i++) {
         const rh_Kernel *k = &m->kernel[i];
         if (k->privsize > 32 << 20) { text_f(log, "error: kernel '%s' uses %d bytes of private memory\n", k->name, k->privsize); cpu_unbuild(d, p); return CL_BUILD_PROGRAM_FAILURE; }
         /* the frame, with room for values that the compiler keeps in memory, and for the math functions */
         if (k->barrier) p->stack[i] = ((size_t)k->privsize + (size_t)k->nreg * 16 + 32768 + 4095) & ~(size_t)4095;
     }
-    RCC_set_diag(p->rcc, cpu_diag, log);
-    RCC_option(p->rcc, "-O2");
-    RCC_option(p->rcc, "-nostdinc");
-    RCC_option(p->rcc, "-nostdlib");
-    cpu_symbols(p->rcc);
     c = rh_emit_c(m);
-    bad = !c || RCC_compile_string(p->rcc, "kernels.c", c) || RCC_relocate(p->rcc);
+    { rh_HostOptions o = {0}; o.file = "kernels.c"; o.text = c; o.nowarn = 1; obj = c ? rh_compile_host(&o, &n, NULL, &msg) : NULL; }
     free(c);
+    if (!obj && msg) text_f(log, "%s\n", msg);
+    free(msg);
+    bad = !obj || !(p->code = load_object(obj, cpu_symbol, &what));
+    if (obj && bad) text_f(log, "error: there is no %s\n", what);
     for (i = 0; i < m->nkernel && !bad; i++) {
         char name[512];
         snprintf(name, sizeof name, "k_%s", m->kernel[i].name);
-        if (!(u.p = RCC_symbol(p->rcc, name))) bad = 1; else p->fn[i] = u.fn;
+        if (!(u.p = loaded_symbol(p->code, name))) bad = 1; else p->fn[i] = u.fn;
     }
-    if (!bad && (u.p = RCC_symbol(p->rcc, "k__init")) != NULL) u.init();
+    if (!bad && (u.p = loaded_symbol(p->code, "k__init")) != NULL) u.init();
     if (bad) { text_f(log, "error: the CPU back end failed\n"); cpu_unbuild(d, p); return CL_BUILD_PROGRAM_FAILURE; }
     *out = p;
     return CL_SUCCESS;
@@ -494,9 +494,10 @@ static int cpu_probe(cl_device_id d) {
     d->mhz = (cl_uint)(sysnum("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", 0) / 1000);
     d->cachesize = sysnum("/sys/devices/system/cpu/cpu0/cache/index3/size", 1 << 20);
     d->cacheline = (cl_uint)sysnum("/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size", 64);
-    d->maxgroup = d->maxitem[0] = d->maxitem[1] = d->maxitem[2] = 4096;
+    d->svm = 1;
+    d->maxgroup = d->maxitem[0] = d->maxitem[1] = d->maxitem[2] = RH_GROUP_CPU;
     d->memsize = (cl_ulong)sysconf(_SC_PHYS_PAGES) * (cl_ulong)sysconf(_SC_PAGESIZE);
-    d->maxalloc = d->memsize / 2;
+    d->maxalloc = d->memsize / 4;
     d->localsize = 1 << 20;
     d->localtype = CL_GLOBAL;
     return 1;
