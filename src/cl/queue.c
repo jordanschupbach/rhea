@@ -101,6 +101,76 @@ static int event_joins(cl_command_queue q, cl_event e) {
     return 1;
 }
 
+/* Takes e, which p points to, from the queue, perhaps with those after it, and runs it. s: an error
+   of what it waited for. The lock is held before and after. */
+static void queue_step(cl_command_queue q, cl_event *p, cl_event e, cl_int s) {
+    cl_event more[RUNS];
+    Launch *l[RUNS];
+    int ooo = (q->props & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) != 0, timed = (q->props & CL_QUEUE_PROFILING_ENABLE) != 0, n = 1, i;
+    if (!(*p = e->next)) q->tail = p;
+    q->running = more[0] = e;
+    if (!s && !ooo && !timed && q->dev->ops->runs && event_joins(q, e)) /* all that wait already */
+        while (n < RUNS && q->head && event_joins(q, q->head)) { more[n] = q->head; if (!(q->head = more[n++]->next)) q->tail = &q->head; }
+    if (!s && !timed) for (i = 0; i < n; i++) if (!more[i]->cb) more[i]->status = CL_RUNNING; /* nobody wants to know more */
+    pthread_mutex_unlock(&G);
+    if (!s) {
+        for (i = 0; i < n; i++) { if (more[i]->status != CL_RUNNING) { event_status(more[i], CL_SUBMITTED); event_status(more[i], CL_RUNNING); } l[i] = more[i]->launch; }
+        if (n > 1) { for (i = 0; i < n && !s; i++) s = prepare_kernel(more[i], q->dev); if (!s) s = q->dev->ops->runs(q->dev, l, n); }
+        else s = command_run(e);
+    }
+    if (s > 0) s = -9999;
+    for (i = 0; i < n; i++) event_cleanup(more[i]);
+    pthread_mutex_lock(&G);
+    q->late = 1;
+    if (!timed) for (i = 0; i < n; i++) if (!more[i]->cb) more[i]->status = s; /* the others after that, in their order */
+    pthread_cond_broadcast(&Gcond);
+    pthread_mutex_unlock(&G);
+    for (i = 0; i < n; i++) if (more[i]->status > CL_COMPLETE) event_status(more[i], s);
+    for (i = 0; i < n; i++) rhea_clReleaseEvent(more[i]);
+    pthread_mutex_lock(&G);
+    q->running = NULL;
+    q->late = 0;
+    pthread_cond_broadcast(&Gcond);
+}
+
+/* Short commands of the CPU: a thread that waits for the queue runs them itself, which is much
+   faster than to wait for another thread. For a moment the thread of the queue leaves them to it. */
+enum { HEADSTART = 1500 }; /* ns */
+static int event_quick(cl_command_queue q, cl_event e) {
+    if (q->props & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE || !q->dev->ops->quick || e->cb) return 0;
+    switch (e->type) {
+    case CL_COMMAND_NDRANGE_KERNEL: return e->launch && !e->launch->print && e->launch->native && q->dev->ops->quick(e->launch);
+    case CL_COMMAND_READ_BUFFER: case CL_COMMAND_WRITE_BUFFER: case CL_COMMAND_COPY_BUFFER: case CL_COMMAND_FILL_BUFFER: case CL_COMMAND_MARKER: return 1;
+    }
+    return 0;
+}
+static int queue_help(cl_command_queue q) { /* runs the next command if it is a quick one; the lock is held */
+    cl_event e = q->head;
+    cl_int s = CL_SUCCESS;
+    int was = in_queue;
+    if (!e || q->running || !event_quick(q, e) || !event_ready(e, &s)) return 0;
+    in_queue = 1;
+    queue_step(q, &q->head, e, s);
+    in_queue = was;
+    return 1;
+}
+/* Waits until e is complete, or, if e is NULL, everything in the queue. The lock is held. */
+static void queue_wait(cl_command_queue q, cl_event e) {
+    uint64_t until = now() + 30000;
+#define DONE (e ? *(cl_int volatile *)&e->status <= CL_COMPLETE : !*(cl_event volatile *)&q->head && !*(cl_event volatile *)&q->running)
+    while (!DONE) {
+        cl_event first;
+        if (queue_help(q)) { until = now() + 30000; continue; }
+        if (now() >= until) { pthread_cond_wait(&Gcond, &G); continue; }
+        /* somebody else is at it, or has to begin: looks for a while, without the lock, before the thread sleeps */
+        first = q->running ? NULL : q->head;
+        pthread_mutex_unlock(&G);
+        while (!DONE && now() < until) { cl_event h = *(cl_event volatile *)&q->head; if (!*(cl_event volatile *)&q->running && h && h != first) break; }
+        pthread_mutex_lock(&G);
+    }
+#undef DONE
+}
+
 static void *queue_main(void *arg) {
     cl_command_queue q = arg;
     cl_context c = q->ctx;
@@ -109,10 +179,22 @@ static void *queue_main(void *arg) {
     in_queue = 1;
     pthread_mutex_lock(&G);
     for (;;) {
-        cl_event e, *p, more[RUNS];
-        Launch *l[RUNS];
+        cl_event e, *p;
         cl_int s = CL_SUCCESS;
-        int n = 1, i;
+        if (q->running) { /* by a thread that waits for the queue */
+            pthread_mutex_unlock(&G);
+            SPIN(*(cl_event volatile *)&q->running);
+            pthread_mutex_lock(&G);
+            if (q->running) pthread_cond_wait(&Gcond, &G);
+            continue;
+        }
+        if (q->head && !q->stop && now() - q->since < HEADSTART && event_quick(q, q->head)) {
+            uint64_t until = q->since + HEADSTART;
+            pthread_mutex_unlock(&G);
+            while (now() < until && *(cl_event volatile *)&q->head && !*(cl_event volatile *)&q->running) {}
+            pthread_mutex_lock(&G);
+            if (q->running || !q->head) continue;
+        }
         for (p = &q->head; (e = *p) != NULL; p = &e->next) {
             if ((!e->all || e == q->head) && event_ready(e, &s)) break;
             s = CL_SUCCESS;
@@ -129,26 +211,7 @@ static void *queue_main(void *arg) {
             pthread_cond_wait(&Gcond, &G);
             continue;
         }
-        if (!(*p = e->next)) q->tail = p;
-        q->running = more[0] = e;
-        if (!s && !ooo && !(q->props & CL_QUEUE_PROFILING_ENABLE) && q->dev->ops->runs && event_joins(q, e)) /* all that wait already */
-            while (n < RUNS && q->head && event_joins(q, q->head)) { more[n] = q->head; if (!(q->head = more[n++]->next)) q->tail = &q->head; }
-        pthread_mutex_unlock(&G);
-        if (!s) {
-            for (i = 0; i < n; i++) { event_status(more[i], CL_SUBMITTED); event_status(more[i], CL_RUNNING); l[i] = more[i]->launch; }
-            if (n > 1) { for (i = 0; i < n && !s; i++) s = prepare_kernel(more[i], q->dev); if (!s) s = q->dev->ops->runs(q->dev, l, n); }
-            else s = command_run(e);
-        }
-        if (s > 0) s = -9999;
-        pthread_mutex_lock(&G);
-        q->late = 1;
-        pthread_mutex_unlock(&G);
-        for (i = 0; i < n; i++) { event_cleanup(more[i]); event_status(more[i], s); }
-        for (i = 0; i < n; i++) rhea_clReleaseEvent(more[i]);
-        pthread_mutex_lock(&G);
-        q->running = NULL;
-        q->late = 0;
-        pthread_cond_broadcast(&Gcond);
+        queue_step(q, p, e, s);
     }
     counted = q->counted;
     pthread_mutex_unlock(&G);
@@ -270,7 +333,7 @@ API(cl_int, clWaitForEvents, (cl_uint n, const cl_event *v)) {
     for (i = 1; i < n; i++) if (v[i]->ctx != v[0]->ctx) return CL_INVALID_CONTEXT;
     pthread_mutex_lock(&G);
     for (i = 0; i < n; i++) {
-        while (v[i]->status > CL_COMPLETE) pthread_cond_wait(&Gcond, &G);
+        if (v[i]->queue) queue_wait(v[i]->queue, v[i]); else while (v[i]->status > CL_COMPLETE) pthread_cond_wait(&Gcond, &G);
         if (v[i]->status < 0) r = CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST;
     }
     pthread_mutex_unlock(&G);
@@ -368,14 +431,12 @@ static cl_int cmd_submit(cl_event e, cl_bool blocking, cl_event *out) { /* e bel
     if (out) { rhea_clRetainEvent(e); *out = e; }
     e->time[0] = now();
     pthread_mutex_lock(&G);
+    if (!q->head && !q->running) q->since = e->time[0];
     *q->tail = e;
     q->tail = &e->next;
     pthread_cond_broadcast(&Gcond);
     if (!blocking) { pthread_mutex_unlock(&G); return CL_SUCCESS; }
-    pthread_mutex_unlock(&G);
-    SPIN(*(cl_int volatile *)&e->status > CL_COMPLETE);
-    pthread_mutex_lock(&G);
-    while (e->status > CL_COMPLETE) pthread_cond_wait(&Gcond, &G);
+    queue_wait(q, e);
     s = e->status;
     pthread_mutex_unlock(&G);
     rhea_clReleaseEvent(e);
@@ -388,9 +449,8 @@ static cl_int cmd_submit(cl_event e, cl_bool blocking, cl_event *out) { /* e bel
 API(cl_int, clFlush, (cl_command_queue q)) { return ISOBJ(q, MAGIC_QUEUE) ? CL_SUCCESS : CL_INVALID_COMMAND_QUEUE; }
 API(cl_int, clFinish, (cl_command_queue q)) {
     if (!ISOBJ(q, MAGIC_QUEUE)) return CL_INVALID_COMMAND_QUEUE;
-    SPIN(*(cl_event volatile *)&q->head || *(cl_event volatile *)&q->running);
     pthread_mutex_lock(&G);
-    while (q->head || q->running) pthread_cond_wait(&Gcond, &G);
+    queue_wait(q, NULL);
     pthread_mutex_unlock(&G);
     return CL_SUCCESS;
 }

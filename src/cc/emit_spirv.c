@@ -13,10 +13,11 @@ enum { /* the operations we use, numbered as in the SPIR-V specification */
     Sp_FOrdGreaterThan = 186, Sp_FOrdLessThanEqual = 188, Sp_FOrdGreaterThanEqual = 190, Sp_ShiftRightLogical = 194, Sp_ShiftRightArithmetic, Sp_ShiftLeftLogical,
     Sp_BitwiseOr, Sp_BitwiseXor, Sp_BitwiseAnd, Sp_Not, Sp_BitCount = 205, Sp_ControlBarrier = 224, Sp_MemoryBarrier, Sp_AtomicExchange = 229, Sp_AtomicCompareExchange,
     Sp_AtomicIAdd = 234, Sp_AtomicISub, Sp_AtomicSMin, Sp_AtomicUMin, Sp_AtomicSMax, Sp_AtomicUMax, Sp_AtomicAnd, Sp_AtomicOr, Sp_AtomicXor, Sp_LoopMerge = 246,
-    Sp_SelectionMerge, Sp_Label, Sp_Branch, Sp_BranchConditional, Sp_Return = 253, Sp_Unreachable = 255, Sp_ExecutionModeId = 331, Sp_FmaKHR = 4427
+    Sp_SelectionMerge, Sp_Label, Sp_Branch, Sp_BranchConditional, Sp_Return = 253, Sp_Unreachable = 255, Sp_ExecutionModeId = 331, Sp_GroupNonUniformElect = 333, Sp_GroupNonUniformShuffle = 345, Sp_GroupNonUniformIAdd = 349, Sp_GroupNonUniformFAdd, Sp_GroupNonUniformSMin = 353, Sp_GroupNonUniformUMin, Sp_GroupNonUniformFMin, Sp_GroupNonUniformSMax, Sp_GroupNonUniformUMax, Sp_GroupNonUniformFMax,
+    Sp_FmaKHR = 4427
 };
 enum { SC_INPUT = 1, SC_WORKGROUP = 4, SC_FUNCTION = 7, SC_PUSH = 9, SC_PHYSICAL = 5349 };                   /* storage classes */
-enum { GL_ROUNDEVEN = 2, GL_TRUNC, GL_FABS, GL_FLOOR = 8, GL_CEIL, GL_SIN = 13, GL_COS, GL_EXP2 = 29, GL_LOG2, GL_SQRT, GL_INVERSESQRT, GL_FMA = 50, GL_FINDUMSB = 75, GL_NMIN = 79, GL_NMAX };
+enum { GL_ROUNDEVEN = 2, GL_TRUNC, GL_FABS, GL_FLOOR = 8, GL_CEIL, GL_SIN = 13, GL_COS, GL_EXP2 = 29, GL_LOG2, GL_SQRT, GL_INVERSESQRT, GL_FMA = 50, GL_UMIN = 38, GL_FINDUMSB = 75, GL_NMIN = 79, GL_NMAX };
 enum { SEM_BOTH = 8 | 0x40 | 0x100 | 0x2000 | 0x4000 };  /* acquire and release, all memory, make available and visible */
 
 typedef struct { uint32_t *p; int n, cap; } Words;
@@ -40,10 +41,11 @@ typedef struct {
     uint32_t *konst, *val, *bval, *reg;   /* for each register: constant, value and truth value in this block, variable */
     int64_t *kval; int *stamp, now;       /* the last two are valid if stamp is now */
     int *slotof, *own; int64_t *slotat; uint32_t *slotvar, depot; int64_t ndepot;
-    uint32_t main, ext, push, lid, wgid, esc, local[4], face[8]; int nface;
+    uint32_t main, ext, push, lid, wgid, esc, local[4], face[12]; int nface;
     int size_at[3], local_at[4];
     uint32_t f32, f64;                    /* the types, if used */
-    int small, atomic64, fma, argpush, dead;
+    int small, atomic64, fma, argpush, dead, waves, shuffles;
+    uint32_t wave[4];                     /* the size, number, .. of sub-groups */
     BB *b; int nb, *order, nreach, bad;
     Loop *loop;
 } Spv;
@@ -352,7 +354,38 @@ static uint32_t sp_ctx(Spv *S, int what) {
     return sp_wide(S, sp_member(S, (int)offsetof(rh_Push, groups) + d * 4));
 }
 
+static uint32_t sp_wave(Spv *S, int n, int builtin) { /* a number that is built in */
+    if (!S->wave[n]) { S->wave[n] = sp_outer(S, SC_INPUT, U32T); sw_op(&S->deco, Sp_Decorate, 3, S->wave[n], 11, builtin); }
+    return sp_v(S, Sp_Load, U32T, 1, S->wave[n], 0, 0);
+}
+
 /* ---- instructions ---- */
+
+static void sp_together(Spv *S, Ins *i) { /* I_WAVE */
+    static const uint16_t op[3][3] = {{Sp_GroupNonUniformIAdd, Sp_GroupNonUniformIAdd, Sp_GroupNonUniformFAdd}, {Sp_GroupNonUniformUMin, Sp_GroupNonUniformSMin, Sp_GroupNonUniformFMin},
+        {Sp_GroupNonUniformUMax, Sp_GroupNonUniformSMax, Sp_GroupNonUniformFMax}};
+    uint32_t in = sp_u32(S, 3), t, a, b, id;
+    S->waves = 1;
+    switch (i->sub) {
+    case W_BARRIER: sw_op(&S->body, Sp_ControlBarrier, 3, in, sp_u32(S, 2), sp_u32(S, SEM_BOTH)); return;
+    case W_ELECT: sp_setbool(S, i->d, sp_v(S, Sp_GroupNonUniformElect, sp_bool(S), 1, in, 0, 0)); return;
+    case W_SIZE: sp_set(S, i->d, sp_v(S, Sp_GroupNonUniformIAdd, U32T, 3, in, 0, sp_u32(S, 1))); return; /* the built-in number is how many there could be */
+    case W_COUNT: sp_set(S, i->d, sp_wave(S, 1, 38)); return;
+    case W_ID: sp_set(S, i->d, sp_wave(S, 2, 40)); return;
+    case W_LID: sp_set(S, i->d, sp_wave(S, 3, 41)); return;
+    case W_MOST:
+        a = sp_v(S, Sp_IMul, U32T, 2, sp_v(S, Sp_IMul, U32T, 2, S->main + 1, S->main + 2, 0), S->main + 3, 0);
+        b = sp_wave(S, 0, 36);
+        sp_set(S, i->d, sp_v(S, Sp_Select, U32T, 3, sp_v(S, Sp_ULessThan, sp_bool(S), 2, a, b, 0), a, b));
+        return;
+    }
+    t = sp_type(S, i->mt);
+    a = sp_use(S, i->a);
+    if (i->sub == W_CAST) { S->shuffles = 1; b = sp_use(S, i->b); sp_set(S, i->d, sp_v(S, Sp_GroupNonUniformShuffle, t, 3, in, a, b)); return; }
+    id = S->next++;
+    sw_op(&S->body, op[i->sub % 3][i->mt >= F32 ? 2 : isneg(i->mt)], 5, t, id, in, i->sub / 3, a);
+    sp_set(S, i->d, id);
+}
 
 static uint32_t sp_mulhi64(Spv *S, uint32_t a, uint32_t b, int sign) { /* out of products of 32 bits */
 #define OP2(op, x, y) sp_v(S, op, U64T, 2, (x), (y), 0)
@@ -399,6 +432,33 @@ static void sp_math(Spv *S, Ins *i) {
     default: v = sp_gl(S, gl[i->sub], t, mathfn[i->sub].n, a, b, c);
     }
     sp_set(S, i->d, v);
+}
+
+/* I_F2H, I_H2F. Not PackHalf2x16: Vulkan leaves the rounding open, and Radeons round to zero; and
+   NVIDIA (driver 620.73) takes a value packed and unpacked for the value itself. */
+static uint32_t sp_i2(Spv *S, int op, uint32_t a, uint32_t k) { return sp_v(S, op, U32T, 2, a, sp_u32(S, k), 0); }
+static void sp_half(Spv *S, Ins *i) {
+    uint32_t F = sp_type(S, F32), a = sp_use(S, i->a), s, m, n, small;
+    if (i->op == I_F2H) {
+        a = sp_v(S, Sp_Bitcast, U32T, 1, a, 0, 0);
+        s = sp_i2(S, Sp_BitwiseAnd, sp_i2(S, Sp_ShiftRightLogical, a, 16), 0x8000);
+        a = sp_i2(S, Sp_BitwiseAnd, a, 0x7fffffff);
+        m = sp_gl(S, GL_UMIN, U32T, 2, a, sp_u32(S, 0x477ff000), 0); /* 65520 and more: infinity */
+        n = sp_i2(S, Sp_IAdd, m, 0xfffu - 0x38000000u);
+        n = sp_i2(S, Sp_ShiftRightLogical, sp_v(S, Sp_IAdd, U32T, 2, n, sp_i2(S, Sp_BitwiseAnd, sp_i2(S, Sp_ShiftRightLogical, m, 13), 1), 0), 13);
+        small = sp_i2(S, Sp_ISub, sp_v(S, Sp_Bitcast, U32T, 1, sp_fop(S, Sp_FAdd, F, sp_v(S, Sp_Bitcast, F, 1, a, 0, 0), sp_flo(S, F32, 0.5)), 0, 0), 0x3f000000); /* its last bit is worth 2^-24 */
+        n = sp_v(S, Sp_Select, U32T, 3, sp_v(S, Sp_ULessThan, sp_bool(S), 2, a, sp_u32(S, 0x38800000), 0), small, n);
+        n = sp_v(S, Sp_Select, U32T, 3, sp_v(S, Sp_UGreaterThan, sp_bool(S), 2, a, sp_u32(S, 0x7f800000), 0), sp_u32(S, 0x7e00), n);
+        sp_set(S, i->d, sp_v(S, Sp_BitwiseOr, U32T, 2, s, n, 0));
+        return;
+    }
+    s = sp_i2(S, Sp_ShiftLeftLogical, sp_i2(S, Sp_BitwiseAnd, a, 0x8000), 16);
+    m = sp_i2(S, Sp_ShiftLeftLogical, sp_i2(S, Sp_BitwiseAnd, a, 0x7fff), 13);
+    n = sp_i2(S, Sp_IAdd, m, 0x38000000);
+    n = sp_v(S, Sp_Select, U32T, 3, sp_v(S, Sp_UGreaterThanEqual, sp_bool(S), 2, m, sp_u32(S, 0xf800000), 0), sp_i2(S, Sp_BitwiseOr, m, 0x7f800000), n);
+    small = sp_v(S, Sp_Bitcast, U32T, 1, sp_fop(S, Sp_FSub, F, sp_v(S, Sp_Bitcast, F, 1, sp_i2(S, Sp_IAdd, m, 0x38800000), 0, 0), sp_flo(S, F32, 0x1p-14)), 0, 0);
+    n = sp_v(S, Sp_Select, U32T, 3, sp_v(S, Sp_ULessThan, sp_bool(S), 2, m, sp_u32(S, 0x800000), 0), small, n);
+    sp_set(S, i->d, sp_v(S, Sp_Bitcast, F, 1, sp_v(S, Sp_BitwiseOr, U32T, 2, s, n, 0), 0, 0));
 }
 
 static uint32_t sp_count(Spv *S, Ins *i) { /* clz and popcount, for words */
@@ -476,6 +536,7 @@ static void sp_ins(Spv *S, Ins *i) {
     case I_STORE: sp_store(S, i); break;
     case I_ATOM: sp_atomic(S, i); break;
     case I_BARRIER: sw_op(&S->body, Sp_ControlBarrier, 3, sp_u32(S, 2), sp_u32(S, 2), sp_u32(S, SEM_BOTH)); break;
+    case I_WAVE: sp_together(S, i); break;
     case I_FENCE: sw_op(&S->body, Sp_MemoryBarrier, 2, sp_u32(S, i->u.i & 2 ? 5 : 2), sp_u32(S, SEM_BOTH)); break;
     case I_MULHI:
         a = sp_use(S, i->a); b = sp_use(S, i->b);
@@ -484,6 +545,7 @@ static void sp_ins(Spv *S, Ins *i) {
         sp_set(S, i->d, a);
         break;
     case I_CLZ: case I_POPC: a = sp_count(S, i); sp_set(S, i->d, S->f->reg[i->d] == I64 ? sp_wide(S, a) : a); break;
+    case I_F2H: case I_H2F: sp_half(S, i); break;
     case I_MATH: sp_math(S, i); break;
     }
 }
@@ -911,7 +973,7 @@ int rh_emit_spirv(rh_Module *m, int kernel, const rh_SpvTarget *t, rh_Spirv *out
     CAP(S->small, 22); CAP(S->small, 39); CAP(S->small, 4433); CAP(S->small, 4448); /* integers of 16 and 8 bits, also in buffers */
     i = S->local[0] || S->local[1] || S->local[2] || S->local[3];
     CAP(i, 4428); CAP(S->local[0], 4429); CAP(S->local[1], 4430); /* __local memory seen as different types */
-    CAP(S->fma, 6030);
+    CAP(S->fma, 6030); CAP(S->waves, 61); CAP(S->waves, 63); CAP(S->shuffles, 65);
     CAP((t->denorm32 && S->f32) || (t->denorm64 && S->f64), 4464); CAP(t->strict && (S->f32 || S->f64), 6029); CAP(t->nan && !t->strict && (S->f32 || S->f64), 4466); CAP(t->rte && (S->f32 || S->f64), 4467);
 #undef CAP
     if (i) sw_str(&w, Sp_Extension, 0, "SPV_KHR_workgroup_memory_explicit_layout");

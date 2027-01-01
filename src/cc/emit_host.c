@@ -48,7 +48,7 @@ static void h_rel(HX *X, int glob, int type, int64_t add) {
     o->rel[o->nrel].off = (int64_t)o->text.n; o->rel[o->nrel].glob = glob; o->rel[o->nrel].type = type; o->rel[o->nrel++].add = add;
     X->C->glob[glob].used = 1;
 }
-enum { R_64 = 1, R_PC32 = 2, R_PLT32 = 4, R_GOTTPOFF = 22, R_GOTPCRELX = 42 };
+enum { R_64 = 1, R_PC32 = 2, R_PLT32 = 4, R_32 = 10, R_GOTTPOFF = 22, R_GOTPCRELX = 42 };
 
 static HM hm(int base, int64_t disp) { HM m; m.base = base; m.idx = -1; m.scale = 0; m.glob = 0; m.disp = disp; return m; }
 
@@ -913,7 +913,7 @@ static void h_ins(HX *X, int n) {
 static int64_t h_function(CC *C, Func *f, HObj *o) { /* returns where it begins */
     HX x, *X = &x;
     int i, j, n, most = 2, **u, *d;
-    int64_t start, out = 0, at;
+    int64_t start, out = 0, at, *place = NULL;
     memset(X, 0, sizeof *X);
     X->C = C; X->f = f; X->o = o;
 #define ROOM(p, n) (p) = cc_alloc(C, (size_t)((n) + 1) * sizeof *(p))
@@ -950,6 +950,7 @@ static int64_t h_function(CC *C, Func *f, HObj *o) { /* returns where it begins 
     X->frame = ALIGN(X->frame + out, 16);
     if (X->frame > INT32_MAX / 2) cc_error(C, NULL, "the variables of '%s' are too large", f->name);
     while (o->text.n & 15) h_b(X, 0xcc);
+    if (C->debug) { place = cc_alloc(C, (size_t)(f->nins + 1) * sizeof *place); dw_line(C, (int64_t)o->text.n, f->loc, 1); }
     start = (int64_t)o->text.n;
     h_b(X, 0x55);
     h_rr(X, 1, 0x8b, BP, SP);
@@ -961,7 +962,11 @@ static int64_t h_function(CC *C, Func *f, HObj *o) { /* returns where it begins 
         h_rr(X, 0, 0x84, AX, AX);
         { size_t s = h_skip(X, 4); for (i = 0; i < 8; i++) h_rm(X, 0, 0x0f29, i, hm(BP, X->save + 48 + i * 16)); h_here(X, s); }
     }
-    for (i = 0; i < f->nins; i++) if (!(f->ins[i].op != I_DEAD && h_pure(&f->ins[i]) && f->ins[i].d && X->rem[f->ins[i].d])) h_ins(X, i);
+    for (i = 0; i < f->nins; i++) {
+        if (place) { place[i] = (int64_t)o->text.n; if (f->ins[i].op != I_DEAD && f->ins[i].op != I_LABEL) dw_line(C, place[i], f->ins[i].loc, C->debug > 1 && i == f->body); }
+        if (!(f->ins[i].op != I_DEAD && h_pure(&f->ins[i]) && f->ins[i].d && X->rem[f->ins[i].d])) h_ins(X, i);
+    }
+    if (place) { place[f->nins] = (int64_t)o->text.n; dw_function(C, f, start, place[f->nins] - start, X->slot, place); }
     for (i = 0; i < X->nfix; i++) { int32_t v = (int32_t)(X->label[X->fix[i].label] - X->fix[i].at - 4); memcpy(o->text.p + X->fix[i].at, &v, 4); }
     for (i = 0; i < f->ntaken; i += 2) { Global *g = &C->glob[f->taken[i + 1] - 1]; g->at = X->label[f->taken[i]]; g->def = 1; }
     if (C->cx) eh_tables(C, f, X->site, X->nsite, X->label, start, (int64_t)o->text.n - start, X->saved, X->nsaved);

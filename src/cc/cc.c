@@ -18,6 +18,7 @@
 #include "asm_host.c"
 #include "opt.c"
 #include "cxx/cxx.h"
+#include "dwarf.c"
 #include "cxx/base.c"
 #include "cxx/type.c"
 #include "cxx/conv.c"
@@ -45,7 +46,7 @@ static void cc_keywords(CC *C) {
 #undef X
     };
     static const char *const under[] = {"global", "local", "constant", "private", "kernel", "read_only", "write_only", "read_write", "attribute", "const", "volatile", "restrict", "inline", "signed", "alignof"};
-    static const struct { const char *s; int k; } vec[] = {{"char", CHAR}, {"uchar", UCHAR}, {"short", SHORT}, {"ushort", USHORT}, {"int", INT}, {"uint", UINT}, {"long", LONG}, {"ulong", ULONG}, {"float", FLOAT}, {"double", DOUBLE}};
+    static const struct { const char *s; int k; } vec[] = {{"char", CHAR}, {"uchar", UCHAR}, {"short", SHORT}, {"ushort", USHORT}, {"int", INT}, {"uint", UINT}, {"long", LONG}, {"ulong", ULONG}, {"half", HALF}, {"float", FLOAT}, {"double", DOUBLE}};
     static const uint8_t len[] = {2, 3, 4, 8, 16};
     char s[40];
     size_t i, j;
@@ -169,7 +170,7 @@ static void cc_macros(CC *C, const char *defs) {
     char s[120];
     int i;
     if (C->std >= 200) { cc_begin(C, "<built-in>", "#define ATOMIC_VAR_INIT(x) (x)\n#define ATOMIC_FLAG_INIT 0\n#define CLK_IMAGE_MEM_FENCE 4\n"); cc_drain(C); }
-    sprintf(s, "#define RHEA_CL_STD %d\n%s%s", C->std, C->o->no_double ? "#define RHEA_NO_DOUBLE\n" : "", C->std != 110 && C->std != 100 ? "#define FP_FAST_FMAF 1\n" : "");
+    sprintf(s, "#define RHEA_CL_STD %d\n%s%s%s", C->std, C->o->no_double ? "#define RHEA_NO_DOUBLE\n" : "", C->o->waves ? "#define RHEA_WAVES\n" : "", C->std != 110 && C->std != 100 ? "#define FP_FAST_FMAF 1\n" : "");
     cc_begin(C, "<built-in>", s);
     cc_drain(C);
     cc_begin(C, "<built-in>", (const char *)macros_cl);
@@ -235,7 +236,7 @@ rh_Module *rh_compile(const rh_Options *o, const char *const *src, int nsrc, cha
         cc_parse(C);
         cc_begin(C, "<images>", (const char *)image_cl);
         cc_parse(C);
-        { char s[40]; sprintf(s, "#define RH_GROUP %d\n", o->target == RH_CPU ? RH_GROUP_CPU : RH_GROUP_GPU); cc_begin(C, "<groups>", s); cc_drain(C); }
+        { char s[40]; sprintf(s, "#define RH_GROUP %d\n%s", o->target == RH_CPU ? RH_GROUP_CPU : RH_GROUP_GPU, o->waves ? "#define WAVES\n" : ""); cc_begin(C, "<groups>", s); cc_drain(C); }
         cc_begin(C, "<groups>", (const char *)group_cl);
         cc_parse(C);
         { Sym *y = cc_id(C, "sampler_t")->sym; y->ty = ty_qual(C, y->ty, Q_CONST, 0); y->ty->q = 0; y->ty->rec = &sampler_rec; }

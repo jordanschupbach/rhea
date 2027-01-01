@@ -1152,3 +1152,30 @@ float __rh_lgamma_f32(float x) { int s; return (float)__rh_lgamma_r_f64((double)
 #undef INF_f64
 #undef NAN_f32
 #undef NAN_f64
+
+/* Other functions of half are those of float, rounded; see bi_elem in builtin.c. */
+half __rh_select_f16(half a, half b, short c) { return c < 0 ? b : a; }
+half __rh_bitselect_f16(half a, half b, half c) { return as_half((ushort)((as_ushort(a) & ~as_ushort(c)) | (as_ushort(b) & as_ushort(c)))); }
+int __rh_isnormal_f16(half a) { float x = fabs((float)a); return x >= 0x1p-14f && x <= 65504.0f; }
+half __rh_nextafter_f16(half x, half y) {
+    int i = as_ushort(x), a = i & 0x7fff;
+    if (x != x || y != y) return x + y;
+    if (x == y) return y;
+    if (a == 0) return as_half((ushort)(y < 0 ? 0x8001 : 1));
+    return as_half((ushort)((x < y) == (i < 0x8000) ? i + 1 : i - 1));
+}
+half __rh_modf_f16(half x, half *p) { float t; half r = modf((float)x, &t); *p = t; return r; }
+half __rh_fract_f16(half x, half *p) { float t, r = fract((float)x, &t); *p = t; return r > 0x1.ffcp-1f ? 0x1.ffcp-1f : r; }
+half __rh_sincos_f16(half x, half *c) { *c = cos((float)x); return sin((float)x); }
+half __rh_fma_f16(half a, half b, half c) { /* the product is exact; a sum that is not ends in a 1, so that rounding it again is right */
+    float p = (float)a * b, s = p + c, t = s - p, e = (p - (s - t)) + (c - t);
+    int i = as_int(s);
+    if (isfinite(s) && e != 0 && !(i & 1)) s = as_float(i + ((e > 0) == (s > 0) ? 1 : -1));
+    return s;
+}
+#ifdef WEAK_DIV
+half __rh_div_f16(half a, half b) { /* the quotient in float may be off a little: too much where it is near the middle of two halves */
+    float x = a, y = b, q = native_divide(x, y);
+    return isfinite(q) && q != 0 && isfinite(y) ? q + native_divide(fma(-q, y, x), y) : q;
+}
+#endif

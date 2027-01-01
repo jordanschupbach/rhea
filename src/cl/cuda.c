@@ -200,6 +200,7 @@ static int cuda_probe(cl_device_id *out, int max) {
         d->cachesize = (cl_ulong)a[AT_L2];
         d->cacheline = 128;
         d->wave = 32;
+        d->subgroups = 1;
         d->ecc = a[AT_ECC];
         d->unified = a[AT_INTEGRATED];
         out[found++] = d;

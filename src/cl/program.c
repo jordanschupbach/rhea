@@ -54,6 +54,7 @@ static void build_run(void *arg) {
     o.target = j->dev->host ? RH_CPU : RH_GPU;
     o.weak_div = j->dev->weak;
     o.no_double = j->dev->nodouble;
+    o.waves = j->dev->subgroups;
     o.flush32 = j->dev->flush;
     o.simd = j->dev->simd;
     o.soft_math = o.simd || (soft && *soft == '1');

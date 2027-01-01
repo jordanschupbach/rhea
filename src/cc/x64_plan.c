@@ -42,6 +42,7 @@ typedef struct {
     int lanes, vb;       /* that run in step; the bytes of a vector */
     int avx2;            /* no AVX-512: see a_ev */
     int full;            /* only for calls with all lanes */
+    int irregular;       /* the reason to give up is the control flow: x_tidy may help */
     XBlk *b; int nb, *lab2blk;
     int *u, *d, *maddr;  /* values: 3 operands for each instruction, the result, the address of memory accesses */
     XVal *v; int nv, cv;
@@ -63,6 +64,8 @@ typedef struct {
     int cur;             /* the block */
     int hi;              /* k7 is k1 >> 8 */
     int paired;          /* an instruction whose work is done already */
+    uint8_t *taken;      /* the same, for blocks */
+    int tmp;             /* room for XBLOCK vectors in the frame, or 0 */
     int fused;           /* the value whose truth is in k2, or in the flags with this condition: */
     int fcc;
     int nbar, *resume;
@@ -71,6 +74,7 @@ typedef struct {
 
 typedef struct XMem { struct XMem *next; void *pad; } XMem;
 static _Noreturn void x_bail(X64 *X, const char *why) { X->why = why; longjmp(X->err, 1); }
+static _Noreturn void x_lost(X64 *X, const char *why) { X->irregular = 1; x_bail(X, why); }
 static void *x_alloc(X64 *X, size_t n) {
     XMem *m = calloc(1, sizeof *m + n);
     if (!m) x_bail(X, "no memory");
@@ -96,7 +100,7 @@ static void x_ops(const Ins *i, int *r) { /* the registers it reads */
     r[0] = r[1] = r[2] = 0;
     switch (i->op) {
     case I_LABEL: case I_JMP: case I_RET: case I_ICONST: case I_FCONST: case I_SLOT: case I_LOCAL: case I_GLOBAL: case I_ARG: case I_CTX: case I_BARRIER: case I_FENCE: return;
-    case O_NEG: case O_NOT: case I_BR: case I_BRZ: case I_MOV: case I_EXT: case I_CVT: case I_BITS: case I_LOAD: case I_CLZ: case I_POPC: r[0] = i->a; return;
+    case O_NEG: case O_NOT: case I_BR: case I_BRZ: case I_MOV: case I_EXT: case I_CVT: case I_BITS: case I_LOAD: case I_CLZ: case I_POPC: case I_F2H: case I_H2F: r[0] = i->a; return;
     case I_SEL: r[0] = i->a; r[1] = i->b; r[2] = i->c; return;
     case I_ATOM: r[0] = i->a; r[1] = i->b; if (i->sub == AT_CAS) r[2] = i->c; return;
     case I_MATH: r[0] = i->a; if (mathfn[i->sub].n > 1) r[1] = i->b; if (mathfn[i->sub].n > 2) r[2] = i->c; return;
@@ -160,7 +164,7 @@ static void x_graph(X64 *X) { /* dominators, loops, and what comes after a branc
             if (d < 0) d = p;
             while (d != p) if (d > p) d = X->b[d].idom; else p = X->b[p].idom;
         }
-        if (d < 0) { if (!X->one) x_bail(X, "a block that is only entered from below"); d = 0; }
+        if (d < 0) { if (!X->one) x_lost(X, "a block that is only entered from below"); d = 0; }
         X->b[i].idom = d;
     }
     for (i = 0; i < X->nb; i++) if (!X->b[i].dead) for (j = 0; j < X->b[i].nsucc; j++) {
@@ -168,7 +172,7 @@ static void x_graph(X64 *X) { /* dominators, loops, and what comes after a branc
         uint32_t *l = X->loops + h * nw;
         if (h > i) continue;
         if (X->one && !x_dominates(X, h, i)) continue;
-        if (!x_dominates(X, h, i)) x_bail(X, "a loop with two entries");
+        if (!x_dominates(X, h, i)) x_lost(X, "a loop with two entries");
         SETBIT(l, h); SETBIT(l, i);
         for (more = 1; more; ) for (more = 0, k = X->nb - 1; k > h; k--) if (BIT(l, k)) { int q; for (q = 0; q < X->b[k].npred; q++) if (!BIT(l, X->b[k].pred[q])) { SETBIT(l, X->b[k].pred[q]); more = 1; } }
     }
@@ -377,17 +381,22 @@ static int x_lower(X64 *X, int v, const XVal *r) { /* v is at most as regular as
 }
 static int x_force(X64 *X, int v) { XVal *o = &X->v[v]; if (o->force) return 0; o->force = 1; if (o->sh != SH_V && o->sh != SH_TOP) { o->g = o->sh == SH_S; o->sh = SH_V; } return 1; }
 
+static int x_meet(X64 *X, int b) { /* where lanes that part at the end of b are together again, below it; or -1 */
+    int j = X->b[b].ipdom;
+    while (j >= 0 && j <= b) j = X->b[j].ipdom; /* reached by another round of a loop */
+    return j;
+}
 static int x_diverge(X64 *X, int b) { /* lanes may take different ways at the end of b */
-    int nw = (X->nb + 31) / 32, j = X->b[b].ipdom, i, k, n, more, news = 0, *lab, l;
+    int nw = (X->nb + 31) / 32, j, i, k, n, more, news = 0, *lab, l;
     uint32_t *in = x_alloc(X, (size_t)nw * 4);
-    if (j < 0 || j <= b) x_bail(X, "lanes that do not meet again");
+    if ((j = x_meet(X, b)) < 0) x_lost(X, "lanes that do not meet again");
     lab = x_alloc(X, (size_t)X->nb * sizeof(int)); /* which way led here: a successor + 1; its own number + 1 where ways meet */
     X->b[b].varies = 1;
     for (l = 0; l < X->nb; l++) if (BIT(X->loops + l * nw, b)) { /* all lanes have to be in the same round: one jump back, from the last block */
         for (n = 0, k = 0; k < X->b[l].npred; k++) n += X->b[l].pred[k] >= l;
         for (k = X->nb - 1; !BIT(X->loops + l * nw, k); k--) {}
         for (i = 0; i < X->b[k].nsucc && X->b[k].succ[i] != l; i++) {}
-        if (n != 1 || i == X->b[k].nsucc) x_bail(X, "a loop with several jumps back");
+        if (n != 1 || i == X->b[k].nsucc) x_lost(X, "a loop with several jumps back");
     }
     for (k = 0; k < X->b[b].nsucc; k++) { int s = X->b[b].succ[k]; lab[s] = s + 1; if (s != j) SETBIT(in, s); }
     for (more = 1; more; ) for (more = 0, i = 0; i < X->nb; i++) if (BIT(in, i)) for (k = 0; k < X->b[i].nsucc; k++) {
@@ -398,7 +407,7 @@ static int x_diverge(X64 *X, int b) { /* lanes may take different ways at the en
         if (n != lab[s]) { lab[s] = n; more = 1; }
     }
     for (i = 0; i < X->nb; i++) if (BIT(in, i)) {
-        if (i >= j) x_bail(X, "lanes that meet before they part");
+        if (i >= j) x_lost(X, "lanes that meet before they part");
         if (!X->b[i].div) { X->b[i].div = 1; news = 1; }
     }
     for (i = 0; i < X->nphi; i++) { /* where ways meet, lanes come with different values */
@@ -451,7 +460,7 @@ static int x_shared(X64 *X) { /* a scalar that some lanes change, while others w
     int nw = (X->nb + 31) / 32, a, B, C, i, k, news = 0;
     uint32_t *in = x_alloc(X, (size_t)nw * 4), *all = x_alloc(X, (size_t)nw * 4);
     for (a = 0; a < X->nb; a++) if (X->b[a].varies) {
-        int j = X->b[a].ipdom;
+        int j = x_meet(X, a);
         memset(all, 0, (size_t)nw * 4);
         SETBIT(all, a);
         for (i = a; i < j; i++) if (BIT(all, i)) for (k = 0; k < X->b[i].nsucc; k++) if (X->b[i].succ[k] > i) SETBIT(all, X->b[i].succ[k]);
@@ -501,14 +510,14 @@ static void x_shapes(X64 *X) {
         int nw = (X->nb + 31) / 32, a, best = X->nb;
         for (a = 0; a < X->nb; a++) if (X->b[a].varies) {
             uint32_t *in = x_alloc(X, (size_t)nw * 4);
-            int k, j2 = X->b[a].ipdom;
+            int k, j2 = x_meet(X, a);
             for (k = 0; k < X->b[a].nsucc; k++) if (X->b[a].succ[k] != j2) SETBIT(in, X->b[a].succ[k]);
             for (more = 1; more; ) { more = 0; for (j = 0; j < X->nb; j++) if (BIT(in, j)) for (k = 0; k < X->b[j].nsucc; k++) { int s = X->b[j].succ[k]; if (s != j2 && !BIT(in, s)) { SETBIT(in, s); more = 1; } } }
             if (a != i && !BIT(in, i)) continue;
             SETBIT(in, j2);
             for (j = i + 1; j < best; j++) if (BIT(in, j)) { best = j; break; }
         }
-        if (best == X->nb) x_bail(X, "no way on");
+        if (best == X->nb) x_lost(X, "no way on");
         X->b[i].nxt = best;
         X->b[best].entry = 1;
     }
@@ -591,6 +600,7 @@ static void x_registers(X64 *X) {
     }
 }
 
+enum { XBLOCK = 32 };
 enum { FR_W = 0, FR_ARGS = 8, FR_E = 16, FR_M = 24, FR_A = 64, FR_B = 192, FR_C = 320, FR_D = 448, FR_PEND = 576 };
 
 static void x_frame(X64 *X) {
@@ -604,6 +614,12 @@ static void x_frame(X64 *X) {
     }
     for (i = 1; i < X->nw; i++) if (!X->w[i].konst && X->w[i].to >= 0 && (X->w[i].loc[0] < 0 || X->w[i].save) && x_isg(&X->w[i])) { X->w[i].home = X->frame; X->frame += 8; }
     X->frame = ALIGN(X->frame, 64);
+    if (X->full) for (i = 1; i < X->n && !X->tmp; i++) { /* might there be a block? See x_block */
+        int j, a = X->maddr[i];
+        if ((X->ins[i].op != I_LOAD && X->ins[i].op != I_STORE) || X->v[a].sh != SH_S || X->v[a].slot) continue;
+        for (j = i - 1; j >= 0 && j > i - 8 && !(X->ins[j].op == X->ins[i].op && X->maddr[j] == a); j--) {}
+        if (j >= 0 && j > i - 8) { X->tmp = X->frame; X->frame += XBLOCK * X->vb; }
+    }
     X->slotat = x_alloc(X, (size_t)(X->f->nslot + 1) * sizeof(int));
     for (i = 0; i < X->f->nslot; i++) {
         X->slotat[i + 1] = X->frame;

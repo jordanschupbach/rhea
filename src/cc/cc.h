@@ -176,6 +176,7 @@ struct Sym {
     Sym *params;
     Node *body;
     Sym *labels;
+    Tok *brace;          /* the end of the body */
     int reqd[3], hint[3];
     const char *attrs;
     /* C++ */
@@ -193,7 +194,7 @@ struct Sym {
 
 /* Registers are I32, I64, F32 or F64. Smaller integers are kept extended to 32
    bits by their own signedness. The unsigned types only choose the operation. */
-enum { TNONE, I8, U8, I16, U16, I32, U32, I64, U64, F32, F64, F80, V128 /* the last two are only in memory: I_X87 and places of the C ABI */ };
+enum { TNONE, I8, U8, I16, U16, I32, U32, I64, U64, F32, F64, F80, V128 /* these two are only in memory: I_X87 and places of the C ABI */, F16 /* only in gen.c: a float that half can hold */ };
 
 enum { /* after O_NOT; d is the result, a b c the operands */
     I_LABEL = 32, I_JMP, I_BR, I_BRZ, I_RET,   /* imm: the label */
@@ -208,8 +209,10 @@ enum { /* after O_NOT; d is the result, a b c the operands */
     I_LOAD, I_STORE,                           /* memory type mt, address a + imm, value b */
     I_ATOM,                                    /* sub: AT_..; address a, operands b, c */
     I_BARRIER, I_FENCE,                        /* imm: flags */
+    I_WAVE,                                    /* GPUs: work-items of a sub-group together. sub: W_..; value a of type mt, work-item b */
     I_MATH,                                    /* sub: M_.. */
     I_MULHI, I_CLZ, I_POPC,
+    I_F2H, I_H2F,                              /* a float to the 16 bits of the nearest half, and back */
     /* host programs only */
     I_ENTRY,                                   /* call[0]: where the arguments arrive */
     I_TRAP,
@@ -222,12 +225,14 @@ enum { /* after O_NOT; d is the result, a b c the operands */
     I_FRAME                                    /* address: imm bytes into the registers saved at the entry, or 1 << 20 and more into the arguments on the stack */
 };
 enum { CX_LID, CX_GROUP = 3, CX_LSIZE = 6, CX_NGROUPS = 9, CX_OFFSET = 12, CX_DIM = 15, CX_PRINTF };
+enum { W_ADD, W_MIN, W_MAX, W_INCLUSIVE = 3, W_EXCLUSIVE = 6 /* these two plus one of the first three */, W_CAST = 9, W_BARRIER, W_ELECT /* 1 for one of them */, W_SIZE, W_MOST, W_COUNT, W_ID, W_LID, W_ALL, W_ANY /* only in the syntax tree */ };
 enum { AT_ADD, AT_SUB, AT_XCHG, AT_CAS, AT_MIN, AT_MAX, AT_AND, AT_OR, AT_XOR, AT_NAND, AT_LOAD, AT_STORE, AT_CMPXCHG, AT_FENCE /* the last four only in the syntax tree */ };
 
 typedef struct {
     uint8_t op, ty, mt, as, sub, vol;
     int d, a, b, c;
     union { int64_t i; double f; } u;
+    uint32_t loc;           /* where it comes from, see dwarf.c */
 } Ins;
 
 typedef struct { int64_t size; int align; } Slot;
@@ -257,6 +262,9 @@ typedef struct {
     int variadic, global;           /* global: index + 1 */
     int lsda, ehp, ehs, *ehty, nehty, cehty, *act, nact, cact; /* C++: see gen_cxx.c */
     int vagp, vafp, vastack;        /* the places taken by the arguments before "..." */
+    struct { Sym *s; int slot, scope; } *dv; int ndv, cdv; /* for debuggers: variables, */
+    struct { int up, from, to; } *ds; int nds, cds, scope;  /* and blocks, from one instruction to another */
+    uint32_t loc; int body;
 } Func;
 
 /* The math functions that a target may have: name, number of operands, and
@@ -285,7 +293,7 @@ enum { MATH(X) M_END };
 enum {
     B_NONE, B_ELEM,  /* works on every lane alone */
     B_GEOM, B_WI, B_BARRIER, B_FENCE, B_NAN, B_ANY, B_ALL, B_VLOAD, B_VSTORE, B_VLOADH, B_VSTOREH, B_ATOMIC, B_ATOMIC2, /* that of OpenCL C 2.0 */
-    B_COPY, B_SCOPY, B_WAIT, B_PREFETCH, B_PRINTF, B_IMAGE, B_GROUP, B_SUBGROUP, B_SHUFFLE, B_SHUFFLE2, B_CONVERT, B_AS
+    B_COPY, B_SCOPY, B_WAIT, B_PREFETCH, B_PRINTF, B_IMAGE, B_GROUP, B_SUBGROUP, B_WAVE, B_SHUFFLE, B_SHUFFLE2, B_CONVERT, B_AS
 };
 
 /* ---- the compiler ---- */
@@ -337,7 +345,7 @@ struct CC {
     Global *glob; int nglob, cglob; int64_t ndata; /* ndata: bytes in all, for kernels */
     int64_t varsize;                    /* bytes of the program-scope variables */
     int hidden;                         /* where the hidden arguments of the kernel are */
-    int subgroups;                      /* the kernel uses them */
+    int subgroups, waves;               /* the kernel uses them; as whole work-groups, and those of the device */
     int spirv;                          /* the source was made by read_spirv.c */
     int groupmem;                       /* local memory for the functions of group.cl, + 1 */
     rh_Str *str; int nstr, cstr;
@@ -352,6 +360,7 @@ struct CC {
     int localsize, barrier, printfs, depth;
     struct Eh *eh, *brkeh, *conteh, *reteh; /* C++, gen_cxx.c: what to do at the end of blocks */
     int cxsrc; /* the file is C++ */
+    struct Dwarf *dwarf; int debug; uint32_t loc; Tok *brace; /* debug: 1 lines, 2 variables too; loc: of what is being generated; brace: the end of the last block */
     int cond, cleancond, basevar; /* basevar: the constructor or destructor is that for base classes */
     Ins *cold; int ncold, ccold;
     int *word, nword, cword, cie[2];

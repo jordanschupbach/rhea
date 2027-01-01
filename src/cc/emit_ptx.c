@@ -6,6 +6,7 @@
 static const char *const px_ty[] = {"", "s8", "u8", "s16", "u16", "s32", "u32", "s64", "u64", "f32", "f64"};
 static const char px_cls[] = {0, 0, 0, 0, 0, 'i', 'i', 'l', 'l', 'f', 'd'};
 
+static Func *ir_oneway(CC *C, Func *f); /* x64_tidy.c */
 typedef struct { CC *C; Buf *b; Func *f; rh_Kernel *k; int64_t *slot; } Ptx;
 
 static const char *px_r(Ptx *P, int r) { /* the name of a register */
@@ -56,6 +57,64 @@ static void px_math(Ptx *P, Ins *i) {
     case M_NDIV: buf_f(P->b, "div.%s.%s %s, %s, %s;", i->ty == F32 ? "approx" : "rn", t, R(i->d), R(i->a), R(i->b)); break;
     default: buf_f(P->b, "%s.%s %s, %s;", one[i->sub], t, R(i->d), R(i->a));
     }
+}
+
+/* The work-items of a warp together: lane l is work-item l % 32 of the group. The last warp may not
+   be full, and what is read from a lane that does not exist is not defined. */
+static void px_wave(Ptx *P, Ins *i) {
+    static const char *const op[] = {"add", "min", "max"};
+    Buf *b = P->b;
+    int w = i->sub, wide = w <= W_CAST && ir_size(i->mt) == 8, s, how = w / 3 * 3, k;
+    const char *T = w <= W_CAST ? px_ty[w % 3 == W_ADD && i->mt < F32 ? (wide ? I64 : I32) : i->mt] : "";
+    buf_f(b, "mov.u32 %%w0, %%tid.z; mov.u32 %%w1, %%ntid.y; mov.u32 %%w2, %%tid.y; mad.lo.u32 %%w0, %%w0, %%w1, %%w2; mov.u32 %%w1, %%ntid.x; mov.u32 %%w2, %%tid.x; mad.lo.u32 %%w0, %%w0, %%w1, %%w2;\n"); /* w0: the item */
+    buf_f(b, "  mov.u32 %%w2, %%ntid.y; mul.lo.u32 %%w1, %%w1, %%w2; mov.u32 %%w2, %%ntid.z; mul.lo.u32 %%w1, %%w1, %%w2;\n  "); /* w1: how many there are */
+    switch (w) {
+    case W_ELECT: buf_f(b, "and.b32 %%w0, %%w0, 31; setp.eq.u32 %%p0, %%w0, 0; selp.b32 %s, 1, 0, %%p0;", R(i->d)); return;
+    case W_MOST: buf_f(b, "min.u32 %s, %%w1, 32;", R(i->d)); return;
+    case W_COUNT: buf_f(b, "add.u32 %%w1, %%w1, 31; shr.u32 %s, %%w1, 5;", R(i->d)); return;
+    case W_ID: buf_f(b, "shr.u32 %s, %%w0, 5;", R(i->d)); return;
+    case W_LID: buf_f(b, "and.b32 %s, %%w0, 31;", R(i->d)); return;
+    }
+    buf_f(b, "and.b32 %%w2, %%w0, -32; sub.u32 %%w1, %%w1, %%w2; min.u32 %%w1, %%w1, 32; and.b32 %%w0, %%w0, 31;\n  "); /* w0: the lane, w1: how many lanes */
+    if (w == W_SIZE) { buf_f(b, "mov.u32 %s, %%w1;", R(i->d)); return; }
+    buf_f(b, "mov.u32 %%w2, 1; shl.b32 %%w2, %%w2, %%w1; sub.u32 %%w2, %%w2, 1;\n  "); /* w2: their bits; a shift by 32 gives 0 */
+    if (w == W_BARRIER) { buf_f(b, "membar.cta; bar.warp.sync %%w2; membar.cta;"); return; }
+    if (wide) buf_f(b, "mov.b64 {%%w4, %%w5}, %s; ", R(i->a)); else buf_f(b, "mov.b32 %%w4, %s; ", R(i->a));
+#define GET(mode, x, y) do { for (k = 0; k <= wide; k++) buf_f(b, "shfl.sync.%s.b32 %%w%d, %%w%d, %s, %s, %%w2; ", mode, 6 + k, 4 + k, x, y); } while (0)
+#define PAIR(r, n) (wide ? buf_f(b, "mov.b64 %%%s, {%%w%d, %%w%d}; ", r, n, (n) + 1) : (void)0)
+    if (w == W_CAST) GET("idx", R(i->b), "31");
+    else {
+        const char *cls = i->mt == F64 ? "d" : i->mt == F32 ? "f" : wide ? "l" : "i"; /* the value is in x, what comes from others in y */
+        char x[8], y[8];
+        snprintf(x, sizeof x, "%%x%s0", cls); snprintf(y, sizeof y, "%%x%s1", cls);
+#define TAKE(r, n) do { if (wide) buf_f(b, "mov.b64 %s, {%%w%d, %%w%d}; ", r, n, (n) + 1); else buf_f(b, "mov.b32 %s, %%w%d; ", r, n); } while (0)
+#define SPLIT(r) do { if (wide) buf_f(b, "mov.b64 {%%w4, %%w5}, %s; ", r); else buf_f(b, "mov.b32 %%w4, %s; ", r); } while (0)
+        if (how == W_EXCLUSIVE) { /* that of the lane below; the first one gets what changes nothing */
+            uint64_t none = w % 3 == W_ADD ? 0 : i->mt == F32 ? (w % 3 == W_MIN ? 0x7f800000u : 0xff800000u) : i->mt == F64 ? (w % 3 == W_MIN ? 0x7ff0000000000000ull : 0xfff0000000000000ull)
+                : w % 3 == W_MIN ? (i->mt == I64 ? INT64_MAX : i->mt == U64 ? UINT64_MAX : i->mt == I32 ? INT32_MAX : UINT32_MAX) : (i->mt == I64 ? (uint64_t)INT64_MIN : i->mt == I32 ? (uint32_t)INT32_MIN : 0);
+            GET("up", "1", "0");
+            buf_f(b, "setp.eq.u32 %%p0, %%w0, 0; selp.b32 %%w4, 0x%x, %%w6, %%p0; ", (unsigned)none);
+            if (wide) buf_f(b, "selp.b32 %%w5, 0x%x, %%w7, %%p0; ", (unsigned)(none >> 32));
+        }
+        TAKE(x, 4);
+        for (s = how ? 1 : 16; s && s < 32; s = how ? s * 2 : s / 2) {
+            char at[12];
+            sprintf(at, "%d", s);
+            buf_f(b, "\n  ");
+            if (how) { GET("up", at, "0"); buf_f(b, "setp.ge.u32 %%p0, %%w0, %d; ", s); }
+            else { GET("bfly", at, "31"); buf_f(b, "xor.b32 %%w3, %%w0, %d; setp.lt.u32 %%p0, %%w3, %%w1; ", s); }
+            TAKE(y, 6);
+            buf_f(b, "@%%p0 %s.%s %s, %s, %s; ", op[w % 3], T, x, x, y);
+            SPLIT(x);
+        }
+        if (!how) { buf_f(b, "\n  "); GET("idx", "0", "31"); } /* lane 0 has everything, even if the warp is not full */
+        else { for (k = 0; k <= wide; k++) buf_f(b, "mov.b32 %%w%d, %%w%d; ", 6 + k, 4 + k); }
+    }
+    if (wide) buf_f(b, "mov.b64 %s, {%%w6, %%w7};", R(i->d)); else buf_f(b, "mov.b32 %s, %%w6;", R(i->d));
+#undef GET
+#undef PAIR
+#undef TAKE
+#undef SPLIT
 }
 
 static void px_ins(Ptx *P, Ins *i) {
@@ -125,10 +184,13 @@ static void px_ins(Ptx *P, Ins *i) {
         break;
     }
     case I_BARRIER: buf_f(b, "bar.sync 0;"); break;
+    case I_WAVE: px_wave(P, i); break;
     case I_FENCE: buf_f(b, i->u.i & 2 ? "membar.gl;" : "membar.cta;"); break;
     case I_MULHI: buf_f(b, "mul.hi.%s %s, %s, %s;", px_ty[i->mt], R(i->d), R(i->a), R(i->b)); break;
     case I_CLZ: px_count(P, i, "clz"); break;
     case I_POPC: px_count(P, i, "popc"); break;
+    case I_F2H: buf_f(b, "cvt.rn.f16.f32 %%h0, %s; cvt.u32.u16 %s, %%h0;", R(i->a), R(i->d)); break;
+    case I_H2F: buf_f(b, "cvt.u16.u32 %%h0, %s; cvt.f32.f16 %s, %%h0;", R(i->a), R(i->d)); break;
     case I_MATH: px_math(P, i); break;
     }
     buf_f(b, "\n");
@@ -164,7 +226,7 @@ char *rh_emit_ptx(rh_Module *m, int sm) {
         Ptx P;
         int64_t at = 0;
         int align = 16;
-        P.C = C; P.b = &b; P.k = &m->kernel[i]; P.f = C->fnv[P.k->fn];
+        P.C = C; P.b = &b; P.k = &m->kernel[i]; P.f = ir_oneway(C, C->fnv[P.k->fn]);
         P.slot = cc_xalloc(NULL, ((size_t)P.f->nslot + 1) * sizeof *P.slot);
         for (j = 0; j < P.f->nslot; j++) {
             Slot *s = &P.f->slot[j];
@@ -175,7 +237,7 @@ char *rh_emit_ptx(rh_Module *m, int sm) {
         }
         buf_f(&b, "\n.visible .entry k%d(.param .align 8 .b8 A[%d])\n{\n", (int)(P.k - C->kern), /* names may be too long for the driver */ P.k->argsize + (int)sizeof(rh_Hidden));
         if (at) buf_f(&b, "  .local .align %d .b8 depot[%lld];\n", align, (long long)at);
-        buf_f(&b, "  .reg .pred %%p<1>; .reg .b32 %%t<1>; .reg .b64 %%u<1>;\n  .reg .b32 %%i<%d>; .reg .b64 %%l<%d>; .reg .f32 %%f<%d>; .reg .f64 %%d<%d>;\n", P.f->nreg, P.f->nreg, P.f->nreg, P.f->nreg);
+        buf_f(&b, "  .reg .pred %%p<1>; .reg .b32 %%t<1>; .reg .b16 %%h<1>; .reg .b64 %%u<1>; .reg .b32 %%w<8>; .reg .b32 %%xi<2>; .reg .b64 %%xl<2>; .reg .f32 %%xf<2>; .reg .f64 %%xd<2>;\n  .reg .b32 %%i<%d>; .reg .b64 %%l<%d>; .reg .f32 %%f<%d>; .reg .f64 %%d<%d>;\n", P.f->nreg, P.f->nreg, P.f->nreg, P.f->nreg);
         for (j = 0; j < P.f->nins; j++) px_ins(&P, &P.f->ins[j]);
         buf_f(&b, "}\n");
         free(P.slot);

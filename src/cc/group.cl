@@ -1,7 +1,8 @@
 /* The functions that all work-items of a work-group call together. Each one leaves its
    value in local memory, one of them does the work, and all wait before and after; the
-   last barrier lets the next call use the same memory (see g_var). Here a sub-group is
-   the whole work-group, which the specification allows.
+   last barrier lets the next call use the same memory (see g_var). On the CPU a
+   sub-group is the whole work-group, which the specification allows. Where the device has
+   sub-groups (WAVES), these do most of a sum.
    RH_GROUP: the largest work-group of the device, from cc.c. */
 
 #define LAST() barrier(1) /* CLK_LOCAL_MEM_FENCE */
@@ -13,12 +14,32 @@ T __rh_wg_subbroadcast_##S(T x, uint a) { local T t[1]; T r; if (get_local_linea
 X(int, i32) X(uint, u32) X(long, i64) X(ulong, u64) X(float, f32) X(double, f64)
 #undef X
 
-#define X(T, S, OP, NONE, DO) \
+#ifdef WAVES
+#define X(T, S, OP, DO) \
+T __rh_wg_reduce_##OP##_##S(T x) { \
+    local T t[RH_GROUP]; T r = sub_group_reduce_##OP(x), a, b; uint i, n = __rh_wave_count(), one; \
+    if (n > 1) { \
+        one = __rh_wave_elect(); \
+        if (one) t[__rh_wave_id()] = r; \
+        LAST(); \
+        if (one && __rh_wave_id() == 0) { a = r; for (i = 1; i < n; i++) { b = t[i]; a = DO; } t[0] = a; } \
+        LAST(); r = t[0]; LAST(); \
+    } \
+    return r; }
+#else
+#define X(T, S, OP, DO) \
 T __rh_wg_reduce_##OP##_##S(T x) { \
     local T t[RH_GROUP]; T r, a, b; int i, n = ALL_ITEMS(); \
     t[get_local_linear_id()] = x; LAST(); \
     if (get_local_linear_id() == 0) { a = t[0]; for (i = 1; i < n; i++) { b = t[i]; a = DO; } t[0] = a; } \
-    LAST(); r = t[0]; LAST(); return r; } \
+    LAST(); r = t[0]; LAST(); return r; }
+#endif
+#define Y(T, S) X(T, S, add, a + b) X(T, S, min, b < a ? b : a) X(T, S, max, b > a ? b : a)
+Y(int, i32) Y(uint, u32) Y(long, i64) Y(ulong, u64) Y(float, f32) Y(double, f64)
+#undef X
+#undef Y
+
+#define X(T, S, OP, NONE, DO) \
 T __rh_wg_scan_inclusive_##OP##_##S(T x) { \
     local T t[RH_GROUP]; T r, a, b; int i, n = ALL_ITEMS(); \
     t[get_local_linear_id()] = x; LAST(); \

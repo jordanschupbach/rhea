@@ -151,7 +151,7 @@ int main(void) {
         P("}\n");
     }
     for (i = 0; i < TREES + GRAPHS; i++) /* the barrier is after different ways through the function */
-        P("kernel void k%d(global const uint *in, global uint *out, local uint *l) {\nsize_t i = get_global_id(0), j = get_local_id(0);\nl[j] = %c%d(in[i]);\nbarrier(CLK_LOCAL_MEM_FENCE);\nout[i] = l[j] + 7 * l[(j + 1) %% %d];\n}\n", i, i < TREES ? 't' : 'g', i < TREES ? i : i - TREES, GROUP);
+        P("kernel void k%d(global const uint *in, global uint *out, local uint *l) {\nsize_t i = get_global_id(0), j = get_local_id(0);\nuint s = 0;\nfor (uint r = 0; r < 2; r++) {\nl[j] = %c%d(in[i] + r * 77);\nbarrier(CLK_LOCAL_MEM_FENCE);\ns = s * 3 + l[j] + 7 * l[(j + 1) %% %d];\nbarrier(CLK_LOCAL_MEM_FENCE);\n}\nout[i] = s;\n}\n", i, i < TREES ? 't' : 'g', i < TREES ? i : i - TREES, GROUP);
     p = build(src, "");
     for (i = 0; i < ITEMS; i++) in[i] = rnd(1u << 30);
     a = buffer(sizeof in, in);
@@ -160,20 +160,25 @@ int main(void) {
         char name[16];
         cl_kernel q;
         uint32_t v[ITEMS];
-        int bad = 0;
+        int bad = 0, r;
         sprintf(name, "k%d", i);
         q = kernel(p, name);
         MUST(clSetKernelArg(q, 0, sizeof a, &a)); MUST(clSetKernelArg(q, 1, sizeof b, &b)); MUST(clSetKernelArg(q, 2, GROUP * 4, NULL));
         MUST(clEnqueueNDRangeKernel(Q, q, 1, NULL, &global, &local, 0, NULL, NULL));
         MUST(clEnqueueReadBuffer(Q, b, CL_TRUE, 0, sizeof res, res, 0, NULL, NULL));
-        for (j = 0; j < ITEMS; j++) {
-            State s;
-            memset(&s, 0, sizeof s);
-            s.x = in[j];
-            if (i < TREES) { s.y = in[j] ^ 0x5555; s.fuel = 60; v[j] = run(tree[i], &s) == RETURN ? s.ret : s.x * 3 + s.y; }
-            else { s.fuel = 50; v[j] = graph(i - TREES, &s); }
+        memset(want, 0, sizeof want);
+        for (r = 0; r < 2; r++) {
+            for (j = 0; j < ITEMS; j++) {
+                State s;
+                uint32_t x = in[j] + (uint32_t)r * 77;
+                memset(&s, 0, sizeof s);
+                s.x = x;
+                if (i < TREES) { s.y = x ^ 0x5555; s.fuel = 60; v[j] = run(tree[i], &s) == RETURN ? s.ret : s.x * 3 + s.y; }
+                else { s.fuel = 50; v[j] = graph(i - TREES, &s); }
+            }
+            for (j = 0; j < ITEMS; j++) want[j] = want[j] * 3 + v[j] + 7 * v[j - j % GROUP + (j + 1) % GROUP];
         }
-        for (j = 0; j < ITEMS; j++) { want[j] = v[j] + 7 * v[j - j % GROUP + (j + 1) % GROUP]; bad += want[j] != res[j]; }
+        for (j = 0; j < ITEMS; j++) bad += want[j] != res[j];
         checks++;
         if (bad) { failures++; printf("kernel %s: %d of %d results are wrong\n", name, bad, ITEMS); }
         clReleaseKernel(q);

@@ -57,6 +57,7 @@ typedef struct {
     int (*runs)(cl_device_id d, Launch **l, int n); /* some that do not print, one after the other; NULL: use run */
     size_t (*maxgroup)(cl_device_id d, NativeProgram *p, int kernel); /* largest work-group for a kernel */
     int (*shared)(cl_device_id d, size_t n, uint64_t *addr); /* memory that the program can use at the same address; may be NULL */
+    int (*quick)(Launch *l); /* may any thread run it, on the stack that it has? NULL: no */
 } DevOps;
 
 struct _cl_platform_id { cl_icd_dispatch *dispatch; };
@@ -82,6 +83,7 @@ struct _cl_device_id {
     int simd;                   /* the CPU: work-items in step, 16 with AVX-512, 8 with AVX2; kernels are made by emit_x64.c. 0: by our C compiler, see cpu_build */
     int single;                 /* for tests: only code for one work-item */
     cl_uint wave;               /* work-items that run in step */
+    int subgroups;              /* programs can use them as sub-groups; otherwise these are whole work-groups */
     void *priv;
 };
 
@@ -228,6 +230,7 @@ struct _cl_command_queue {
     int stop;
     int late;                   /* the running command is complete, and its events are being put away */
     int counted;                /* in ending */
+    cl_ulong since;             /* when a command came to the empty queue */
     pthread_t thread;
 };
 

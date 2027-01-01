@@ -43,11 +43,11 @@ static void platform_init_(void) {
 }
 static void platform_init(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, platform_init_); }
 
-#define EXTENSIONS "cl_khr_icd cl_khr_byte_addressable_store cl_khr_global_int32_base_atomics cl_khr_global_int32_extended_atomics "\
+#define EXTENSIONS "cl_khr_icd cl_khr_fp16 cl_khr_byte_addressable_store cl_khr_global_int32_base_atomics cl_khr_global_int32_extended_atomics "\
     "cl_khr_local_int32_base_atomics cl_khr_local_int32_extended_atomics cl_khr_int64_base_atomics cl_khr_int64_extended_atomics cl_khr_il_program cl_khr_extended_versioning "\
     "cl_khr_3d_image_writes cl_khr_depth_images cl_khr_image2d_from_buffer"
 static const char extensions[] = EXTENSIONS " cl_khr_fp64", extensions_nodouble[] = EXTENSIONS;
-static const char *const extnames[] = {"cl_khr_icd", "cl_khr_byte_addressable_store", "cl_khr_global_int32_base_atomics", "cl_khr_global_int32_extended_atomics",
+static const char *const extnames[] = {"cl_khr_icd", "cl_khr_fp16", "cl_khr_byte_addressable_store", "cl_khr_global_int32_base_atomics", "cl_khr_global_int32_extended_atomics",
     "cl_khr_local_int32_base_atomics", "cl_khr_local_int32_extended_atomics", "cl_khr_int64_base_atomics", "cl_khr_int64_extended_atomics", "cl_khr_il_program", "cl_khr_extended_versioning",
     "cl_khr_3d_image_writes", "cl_khr_depth_images", "cl_khr_image2d_from_buffer", "cl_khr_fp64" /* the last one */ /* not cl_khr_subgroups: it asks for independent forward progress, the feature of 3.0 does not */};
 #define NEXT (sizeof extnames / sizeof *extnames)
@@ -120,7 +120,7 @@ API(cl_int, clGetDeviceInfo, (cl_device_id d, cl_device_info what, size_t cap, v
     case CL_DEVICE_NATIVE_VECTOR_WIDTH_CHAR: case CL_DEVICE_NATIVE_VECTOR_WIDTH_SHORT: case CL_DEVICE_NATIVE_VECTOR_WIDTH_INT:
     case CL_DEVICE_NATIVE_VECTOR_WIDTH_LONG: case CL_DEVICE_NATIVE_VECTOR_WIDTH_FLOAT: INFO(cl_uint, 1);
     case CL_DEVICE_PREFERRED_VECTOR_WIDTH_DOUBLE: case CL_DEVICE_NATIVE_VECTOR_WIDTH_DOUBLE: INFO(cl_uint, d->nodouble ? 0 : 1);
-    case CL_DEVICE_PREFERRED_VECTOR_WIDTH_HALF: case CL_DEVICE_NATIVE_VECTOR_WIDTH_HALF: INFO(cl_uint, 0);
+    case CL_DEVICE_PREFERRED_VECTOR_WIDTH_HALF: case CL_DEVICE_NATIVE_VECTOR_WIDTH_HALF: INFO(cl_uint, 1);
     case CL_DEVICE_MAX_CLOCK_FREQUENCY: INFO(cl_uint, d->mhz);
     case CL_DEVICE_ADDRESS_BITS: INFO(cl_uint, 64);
     case CL_DEVICE_MAX_MEM_ALLOC_SIZE: INFO(cl_ulong, d->maxalloc);
@@ -136,7 +136,7 @@ API(cl_int, clGetDeviceInfo, (cl_device_id d, cl_device_info what, size_t cap, v
     case CL_DEVICE_MAX_PIPE_ARGS:
     case CL_DEVICE_PIPE_MAX_ACTIVE_RESERVATIONS: case CL_DEVICE_PIPE_MAX_PACKET_SIZE: case CL_DEVICE_QUEUE_ON_DEVICE_PREFERRED_SIZE:
     case CL_DEVICE_QUEUE_ON_DEVICE_MAX_SIZE: case CL_DEVICE_MAX_ON_DEVICE_QUEUES: case CL_DEVICE_MAX_ON_DEVICE_EVENTS: INFO(cl_uint, 0);
-    case CL_DEVICE_MAX_NUM_SUB_GROUPS: INFO(cl_uint, 1);
+    case CL_DEVICE_MAX_NUM_SUB_GROUPS: INFO(cl_uint, d->subgroups ? (cl_uint)((d->maxgroup + d->wave - 1) / d->wave) : 1);
     case CL_DEVICE_MAX_GLOBAL_VARIABLE_SIZE: case CL_DEVICE_GLOBAL_VARIABLE_PREFERRED_TOTAL_SIZE: INFO(size_t, (size_t)1 << 20);
     case CL_DEVICE_IL_VERSION: INFOS("SPIR-V_1.0 SPIR-V_1.1 SPIR-V_1.2 SPIR-V_1.3 SPIR-V_1.4");
     case CL_DEVICE_ILS_WITH_VERSION: {
@@ -149,7 +149,7 @@ API(cl_int, clGetDeviceInfo, (cl_device_id d, cl_device_info what, size_t cap, v
     case CL_DEVICE_MIN_DATA_TYPE_ALIGN_SIZE: INFO(cl_uint, 128);
     case CL_DEVICE_SINGLE_FP_CONFIG: INFO(cl_device_fp_config, (d->flush ? 0 : CL_FP_DENORM) | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST | CL_FP_ROUND_TO_ZERO | CL_FP_ROUND_TO_INF | CL_FP_FMA | (d->loose ? 0 : CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT));
     case CL_DEVICE_DOUBLE_FP_CONFIG: INFO(cl_device_fp_config, d->nodouble ? 0 : CL_FP_DENORM | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST | CL_FP_ROUND_TO_ZERO | CL_FP_ROUND_TO_INF | CL_FP_FMA);
-    case CL_DEVICE_HALF_FP_CONFIG: INFO(cl_device_fp_config, 0);
+    case CL_DEVICE_HALF_FP_CONFIG: INFO(cl_device_fp_config, CL_FP_DENORM | CL_FP_INF_NAN | CL_FP_ROUND_TO_NEAREST | CL_FP_ROUND_TO_ZERO | CL_FP_ROUND_TO_INF | CL_FP_FMA);
     case CL_DEVICE_GLOBAL_MEM_CACHE_TYPE: INFO(cl_device_mem_cache_type, CL_READ_WRITE_CACHE);
     case CL_DEVICE_GLOBAL_MEM_CACHELINE_SIZE: INFO(cl_uint, d->cacheline);
     case CL_DEVICE_GLOBAL_MEM_CACHE_SIZE: INFO(cl_ulong, d->cachesize);

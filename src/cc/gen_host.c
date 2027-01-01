@@ -337,6 +337,7 @@ static Func *g_function(CC *C, Sym *fn) {
     C->fnv[C->nfn++] = f;
     C->f = f;
     f->name = fn->name->s;
+    if (C->debug) { C->loc = 0; dw_at(C, fn->tok); f->loc = C->loc; }
     g_regs(C, I32, 1);
     f->variadic = fn->ty->variadic == 1;
     f->global = ph_global(C, fn);
@@ -403,7 +404,9 @@ static Func *g_function(CC *C, Sym *fn) {
     C->eh = C->brkeh = C->conteh = NULL; C->cond = C->cleancond = 0; C->basevar = fn->vtt != NULL;
     if (C->cx) gc_enter(C, fn);
     C->reteh = C->eh;
+    f->body = f->nins;
     g_stmt(C, fn->body);
+    if (C->debug && fn->brace) dw_at(C, fn->brace);
     if (vtt) fn->params->next = vtt->next;
     C->hasvla = 0;
     fn->busy = 0;

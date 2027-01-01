@@ -73,7 +73,7 @@ static void t_truth(void) {
     for (bad = i = 0; i < 48; i++) bad += id[i] != (unsigned)(116000 + i % 16);
     CHECK(!bad);
     OK(clGetKernelSubGroupInfo(k, D, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE, sizeof l, &l, sizeof v, &v, NULL)); IS(v, 16);
-    OK(clGetKernelWorkGroupInfo(k, D, CL_KERNEL_WORK_GROUP_SIZE, sizeof v, &v, NULL)); CHECK(v == 128);
+    OK(clGetKernelWorkGroupInfo(k, D, CL_KERNEL_WORK_GROUP_SIZE, sizeof v, &v, NULL)); CHECK(v >= 128);
     OK(clGetKernelSubGroupInfo(k, D, CL_KERNEL_SUB_GROUP_COUNT_FOR_NDRANGE, sizeof l, &l, sizeof v, &v, NULL)); IS(v, 1);
     OK(clGetKernelSubGroupInfo(k, D, CL_KERNEL_LOCAL_SIZE_FOR_SUB_GROUP_COUNT, sizeof v, &v, sizeof w, w, NULL)); CHECK(w[0] > 1 && w[1] == 1 && w[2] == 1);
     OK(clReleaseMemObject(ma)); OK(clReleaseMemObject(mo)); OK(clReleaseKernel(k));

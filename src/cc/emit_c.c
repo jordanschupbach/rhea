@@ -11,6 +11,9 @@ static const char ec_head[] =
     "static inline I32 fb(F32 x) { union { I32 i; F32 f; } u; u.f = x; return u.i; }\n"
     "static inline F64 bd(I64 x) { union { I64 i; F64 f; } u; u.i = x; return u.f; }\n"
     "static inline I64 db(F64 x) { union { I64 i; F64 f; } u; u.f = x; return u.i; }\n"
+    "static inline F32 h2f(I32 h) { U32 s = ((U32)h & 0x8000) << 16, e = (U32)h >> 10 & 31, m = (U32)h & 1023; return !e ? bf((I32)((U32)fb((F32)m * 0x1p-24f) | s)) : bf((I32)(s | (e == 31 ? 0x7f800000 | (m ? 0x400000 : 0) : (e + 112) << 23) | m << 13)); }\n"
+    "static inline I32 f2h(F32 x) { U32 b = (U32)fb(x), s = b >> 16 & 0x8000, a = b & 0x7fffffff; if (a > 0x7f800000) return (I32)(s | 0x7e00); if (a >= 0x477ff000) return (I32)(s | 0x7c00);\n"
+    "  if (a < 0x38800000) return (I32)(s | ((U32)fb(bf((I32)a) + 0.5f) - 0x3f000000)); return (I32)(s | (a - 0x38000000 + 0xfff + (a >> 13 & 1)) >> 13); }\n"
     "static inline I32 div32(I32 a, I32 b) { return b ? (I32)((I64)a / b) : 0; }\n"
     "static inline I32 rem32(I32 a, I32 b) { return b ? (I32)((I64)a % b) : 0; }\n"
     "static inline I64 div64(I64 a, I64 b) { return !b ? 0 : b == -1 ? (I64)(0 - (U64)a) : a / b; }\n"
@@ -112,6 +115,8 @@ static void ec_ins(CC *C, Buf *b, Ins *i, int barrier) {
         else buf_f(b, "r%d = (I32)((I64)r%d * r%d >> 32);\n", i->d, i->a, i->b);
         break;
     case I_CLZ: if (i->mt == U64) buf_f(b, "r%d = r%d ? __builtin_clzll(r%d) : 64;\n", i->d, i->a, i->a); else buf_f(b, "r%d = r%d ? __builtin_clz(r%d) : 32;\n", i->d, i->a, i->a); break;
+    case I_F2H: buf_f(b, "r%d = f2h(r%d);\n", i->d, i->a); break;
+    case I_H2F: buf_f(b, "r%d = h2f(r%d);\n", i->d, i->a); break;
     case I_POPC: buf_f(b, "r%d = __builtin_popcount%s(r%d);\n", i->d, i->mt == U64 ? "ll" : "", i->a); break;
     case I_MATH: {
         const char *f = i->ty == F32 ? "f" : "";

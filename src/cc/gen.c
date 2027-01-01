@@ -11,6 +11,12 @@ typedef struct { /* where a value is kept */
     uint8_t s[16];
 } LV;
 
+static void dw_at(CC *C, const Tok *t);
+static void dw_variable(CC *C, Sym *s);
+static int dw_open(CC *C);
+static void dw_close(CC *C, int up);
+static void dw_line(CC *C, int64_t at, uint32_t loc, int force);
+static void dw_function(CC *C, Func *f, int64_t start, int64_t size, const int64_t *slot, const int64_t *at);
 static int gx(CC *C, Node *n);
 static LV g_lval(CC *C, Node *n);
 static LV g_struct(CC *C, Node *n);
@@ -41,10 +47,10 @@ static int h_pool(CC *C, const void *p, int size);
 
 /* ---- instructions ---- */
 
-static int ir_type(int kind) { static const uint8_t t[] = {0, U8, I8, U8, I16, U16, I32, U32, I64, U64, U16, F32, F64, U64, 0, 0, 0, 0, U64, I64, U64}; return t[kind]; }
-static int ir_class(int t) { return t <= U32 ? I32 : t <= U64 ? I64 : t; }
+static int ir_type(int kind) { static const uint8_t t[] = {0, U8, I8, U8, I16, U16, I32, U32, I64, U64, F16, F32, F64, U64, 0, 0, 0, 0, U64, I64, U64}; return t[kind]; }
+static int ir_class(int t) { return t <= U32 ? I32 : t <= U64 ? I64 : t == F16 ? F32 : t; }
 static int ir_optype(int kind) { int t = ir_type(kind); return t < I32 ? I32 : t; } /* the type to calculate in */
-static int ir_size(int t) { static const uint8_t s[] = {0, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8}; return s[t]; }
+static int ir_size(int t) { static const uint8_t s[] = {0, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8, 16, 16, 2}; return s[t]; }
 
 /* The number of registers a value takes, and their type; see gen_wide.c for the wide ones. */
 static int g_n(const Type *t) { return t->kind == VEC ? (int)t->len : t->kind >= INT128 ? 2 : 1; }
@@ -65,20 +71,32 @@ static Ins *g_ins(CC *C, int op, int ty, int d, int a, int b, int c) {
     memset(i, 0, sizeof *i);
     i->op = (uint8_t)op; i->ty = (uint8_t)ty;
     i->d = d; i->a = a; i->b = b; i->c = c;
+    i->loc = C->loc;
     return i;
 }
 
-static int g_op(CC *C, int op, int ty, int a, int b) { int d = g_regs(C, ty, 1); g_ins(C, op, ty, d, a, b, 0)->mt = (uint8_t)ty; return d; }
-static int g_cmp(CC *C, int op, int ty, int a, int b) { int d = g_regs(C, I32, 1); g_ins(C, op, I32, d, a, b, 0)->mt = (uint8_t)ty; return d; }
+static int g_f2h(CC *C, int a) { int d = g_regs(C, I32, 1); g_ins(C, I_F2H, I32, d, a, 0, 0); return d; }
+static int g_h2f(CC *C, int a) { int d = g_regs(C, F32, 1); g_ins(C, I_H2F, F32, d, a, 0, 0); return d; }
+/* A half is a float register that only has values of half: + - * / and sqrt in float, and
+   then rounded, give the same as they do in half. */
+static int g_half(CC *C, int a) { return g_h2f(C, g_f2h(C, a)); }
+static int g_op(CC *C, int op, int ty, int a, int b) { int d; if (ty == F16) return op == O_NEG ? g_op(C, op, F32, a, b) : g_half(C, g_op(C, op, F32, a, b)); d = g_regs(C, ty, 1); g_ins(C, op, ty, d, a, b, 0)->mt = (uint8_t)ty; return d; }
+static int g_cmp(CC *C, int op, int ty, int a, int b) { int d = g_regs(C, I32, 1); g_ins(C, op, I32, d, a, b, 0)->mt = (uint8_t)(ty == F16 ? F32 : ty); return d; }
 static int g_int(CC *C, int ty, int64_t v) { int d = g_regs(C, ty, 1); g_ins(C, I_ICONST, ir_class(ty), d, 0, 0, 0)->u.i = v; return d; }
-static int g_flo(CC *C, int ty, double v) { int d = g_regs(C, ty, 1); g_ins(C, I_FCONST, ty, d, 0, 0, 0)->u.f = v; return d; }
+static int g_flo(CC *C, int ty, double v) { int d = g_regs(C, ty, 1); g_ins(C, I_FCONST, ir_class(ty), d, 0, 0, 0)->u.f = v; return d; }
 static void g_mov(CC *C, int ty, int d, int s) { if (d != s) g_ins(C, I_MOV, ir_class(ty), d, s, 0, 0); }
 static int g_sel(CC *C, int ty, int c, int a, int b) { int d = g_regs(C, ty, 1); g_ins(C, I_SEL, ir_class(ty), d, c, a, b); return d; }
 static int g_ext(CC *C, int mt, int a) { int d; if (mt >= I32) return a; d = g_regs(C, I32, 1); g_ins(C, I_EXT, I32, d, a, 0, 0)->mt = (uint8_t)mt; return d; }
-static int g_cvt(CC *C, int from, int to, int a) { int d = g_regs(C, to, 1); g_ins(C, I_CVT, to, d, a, 0, 0)->mt = (uint8_t)from; return d; }
-static int g_bits(CC *C, int to, int a) { int d = g_regs(C, to, 1); g_ins(C, I_BITS, ir_class(to), d, a, 0, 0); return d; }
+static int g_doubletohalf(CC *C, int a);
+static int g_cvt(CC *C, int from, int to, int a) {
+    int d;
+    if (from == F16) from = F32;
+    if (to == F16) return from == F64 ? g_doubletohalf(C, a) : g_half(C, from == F32 ? a : g_cvt(C, from, F32, a));
+    if (from == to) return a;
+    d = g_regs(C, to, 1); g_ins(C, I_CVT, to, d, a, 0, 0)->mt = (uint8_t)from; return d; }
+static int g_bits(CC *C, int to, int a) { int d; if (to == F16) return g_h2f(C, a); d = g_regs(C, to, 1); g_ins(C, I_BITS, ir_class(to), d, a, 0, 0); return d; }
 static int g_ctx(CC *C, int what) { int d = g_regs(C, U64, 1); g_ins(C, I_CTX, I64, d, 0, 0, 0)->u.i = what; return d; }
-static int g_math(CC *C, int m, int ty, int a, int b, int c) { int d = g_regs(C, ty, 1); g_ins(C, I_MATH, ty, d, a, b, c)->sub = (uint8_t)m; return d; }
+static int g_math(CC *C, int m, int ty, int a, int b, int c) { int d; if (ty == F16) return g_half(C, g_math(C, m, F32, a, b, c)); d = g_regs(C, ty, 1); g_ins(C, I_MATH, ty, d, a, b, c)->sub = (uint8_t)m; return d; }
 
 static int g_label(CC *C) { return ++C->f->nlabel; }
 static void g_place(CC *C, int l) { g_ins(C, I_LABEL, 0, 0, 0, 0, 0)->u.i = l; }
@@ -86,13 +104,18 @@ static void g_jmp(CC *C, int l) { g_ins(C, I_JMP, 0, 0, 0, 0, 0)->u.i = l; }
 static void g_br(CC *C, int r, int l, int sense) { g_ins(C, sense ? I_BR : I_BRZ, 0, 0, r, 0, 0)->u.i = l; }
 
 static int g_load1(CC *C, int mt, int as, int a, int64_t off, int vol) {
-    int d = g_regs(C, mt, 1);
-    Ins *i = g_ins(C, I_LOAD, ir_class(mt), d, a, 0, 0);
+    int d;
+    Ins *i;
+    if (mt == F16) return g_h2f(C, g_load1(C, U16, as, a, off, vol));
+    d = g_regs(C, mt, 1);
+    i = g_ins(C, I_LOAD, ir_class(mt), d, a, 0, 0);
     i->mt = (uint8_t)mt; i->as = (uint8_t)as; i->vol = (uint8_t)vol; i->u.i = off;
     return d;
 }
 static void g_store1(CC *C, int mt, int as, int a, int64_t off, int v, int vol) {
-    Ins *i = g_ins(C, I_STORE, ir_class(mt), 0, a, v, 0);
+    Ins *i;
+    if (mt == F16) { mt = U16; v = g_f2h(C, v); }
+    i = g_ins(C, I_STORE, ir_class(mt), 0, a, v, 0);
     i->mt = (uint8_t)mt; i->as = (uint8_t)as; i->vol = (uint8_t)vol; i->u.i = off;
 }
 
@@ -133,7 +156,8 @@ static int g_loadbytes(CC *C, LV l, int mt, int64_t off) {
 
 static void g_storebytes(CC *C, LV l, int mt, int64_t off, int v) {
     int sz = ir_size(mt), i;
-    if (mt >= F32) v = g_bits(C, sz == 8 ? I64 : I32, v);
+    if (mt == F16) v = g_f2h(C, v);
+    else if (mt >= F32) v = g_bits(C, sz == 8 ? I64 : I32, v);
     for (i = 0; i < sz; i++) {
         int b = i ? g_op(C, O_SHR, sz == 8 ? U64 : U32, v, g_int(C, I32, i * 8)) : v;
         g_store1(C, U8, l.as, l.r, off + i, sz == 8 ? g_cvt(C, U64, U32, b) : b, l.vol);
@@ -204,7 +228,8 @@ static int g_load(CC *C, LV l, Type *ty) { /* a scalar or vector */
         return r;
     }
     r = g_regs(C, mt, n);
-    for (i = 0; i < n; i++) {
+    for (i = 0; mt == F16 && i < n; i++) g_mov(C, mt, r + i, g_load1(C, mt, l.as, l.r, l.off + (l.swz ? l.s[i] : i) * sz, l.vol));
+    for (i = 0; mt != F16 && i < n; i++) {
         Ins *p = g_ins(C, I_LOAD, ir_class(mt), r + i, l.r, 0, 0);
         p->mt = (uint8_t)mt; p->as = (uint8_t)l.as; p->vol = (uint8_t)l.vol;
         p->u.i = l.off + (l.swz ? l.s[i] : i) * sz;
@@ -310,7 +335,7 @@ static void g_var(CC *C, Sym *s) { /* makes room for a variable of the current f
         C->localsize = (int)ALIGN(C->localsize, al);
         s->slot = C->localsize;
         C->localsize += (int)size;
-    } else if (s->addrtaken || s->ty->kind == STRUCT || s->ty->kind == ARRAY || s->ty->q & Q_VOLATILE || (C->host && (s->ty->kind == VEC || g_isldbl(s->ty) || s->ty->q & Q_ATOMIC))) s->slot = g_slot(C, size, al);
+    } else if (s->addrtaken || s->ty->kind == STRUCT || s->ty->kind == ARRAY || s->ty->q & Q_VOLATILE || (C->host && (s->ty->kind == VEC || g_isldbl(s->ty) || s->ty->q & Q_ATOMIC)) || C->debug > 1) { s->slot = g_slot(C, size, al); dw_variable(C, s); }
     else s->reg = g_regs(C, g_t(s->ty), g_n(s->ty));
 }
 
@@ -403,13 +428,16 @@ static int g_scalarcall(CC *C, Tok *t, Sym *fn, int a, int b, int c) { /* a func
     return g_inline(C, t, fn, v, &res);
 }
 
+static int g_doubletohalf(CC *C, int a) { return g_h2f(C, g_scalarcall(C, NULL, bi_prelude(C, "f2h", DOUBLE, 0), a, g_int(C, I32, RND_RTE), 0)); }
+
 static int64_t kindmin(int k) { return ty_isuns(k) ? 0 : k == CHAR ? -128 : k == SHORT ? -32768 : k == INT ? INT32_MIN : INT64_MIN; }
 static int64_t kindmax(int k) { static const int64_t m[] = {0, 1, 127, 255, 32767, 65535, INT32_MAX, UINT32_MAX, INT64_MAX, -1}; return m[k]; }
 
 static int g_convert(CC *C, Tok *tok, int r, int from, int to, int sat, int rnd) { /* convert_type_sat_rnd */
     int f = ir_type(from), t = ir_type(to), v;
     if (t >= F32) {
-        if (rnd > RND_RTE && !(from == FLOAT || (t == F64 && f < I64) || (t == F32 && f < I32) || from == to)) { /* a result that may be inexact */
+        if (rnd > RND_RTE && to == HALF && from != HALF) return g_h2f(C, g_scalarcall(C, tok, bi_prelude(C, "f2h", from == DOUBLE ? DOUBLE : FLOAT, 0), from >= FLOAT ? r : g_conv(C, r, from, FLOAT), g_int(C, I32, rnd), 0));
+        if (rnd > RND_RTE && !(from == FLOAT || from == HALF || (t == F64 && f < I64) || (t == F32 && f < I32) || from == to)) { /* a result that may be inexact */
             Sym *s = bi_prelude(C, t == F32 ? "rndf" : "rndd", from < INT ? INT : from, 0);
             return g_scalarcall(C, tok, s, r, g_int(C, I32, rnd), 0);
         }
@@ -618,11 +646,14 @@ static int g_inline(CC *C, Tok *t, Sym *fn, const LV *arg, LV *res) {
     int brk = C->brk, cont = C->cont, retlab = C->retlab, retreg = C->retreg, hasvla = C->hasvla, i, r = 0;
     Type *retty = C->retty;
     struct Eh *eh = C->eh, *reteh = C->reteh, *brkeh = C->brkeh, *conteh = C->conteh;
+    int debug = C->debug;
+    uint32_t loc = C->loc;
     int basevar = C->basevar;
     Sym *p, *l;
     (void)res;
     fn = g_resolve(C, fn, t);
     if (fn->busy) cc_error(C, t, "'%s' calls itself, which OpenCL C does not allow", fn->name->s);
+    if (debug > 1) C->debug = 1; /* its variables are not those of this function */
     fn->busy = 1;
     C->nofuse += fn->prelude; /* some of our own functions depend on the rounding of products */
     for (i = 0, p = fn->params; p; p = p->next, i++) {
@@ -648,6 +679,7 @@ static int g_inline(CC *C, Tok *t, Sym *fn, const LV *arg, LV *res) {
     C->brk = brk; C->cont = cont; C->retlab = retlab; C->retreg = retreg; C->retty = retty;
     fn->busy = 0;
     C->nofuse -= fn->prelude;
+    C->debug = debug; C->loc = loc;
     return r;
 }
 
@@ -670,6 +702,7 @@ static int g_weigh(const Node *n, int left) {
 }
 static int g_wantinline(CC *C, Sym *f) {
     if (!f || f->noinline || !f->body || f->busy || C->depth >= 4 || f->ty->variadic || f->knr || f->hasvla || f->hasalloca || f->weak == 1 || f->vtt) return 0;
+    if (C->debug > 1 && f->isstatic && !f->prelude) return 0;
     if (f->isinline) return 1;
     if (!(f->isstatic || f->weak) || C->o->noopt) return 0;
     if (!f->small) f->small = g_weigh(f->body, 36) > 0 ? 1 : 2;
@@ -732,9 +765,9 @@ static int g_printf(CC *C, Node *n) { /* a record in the buffer: size in words, 
         for (i = 0; i < g_n(a->ty); i++) {
             int x = r + i;
             if (nv == 256) cc_error(C, n->tok, "too many arguments");
-            if (k == FLOAT) x = g_cvt(C, F32, F64, x);
+            if (k == FLOAT || k == HALF) x = g_cvt(C, F32, F64, x);
             else if (k <= UINT) x = g_conv(C, x, k, ty_isuns(k) ? ULONG : LONG);
-            v[nv++] = k >= FLOAT && k != PTR ? g_bits(C, I64, x) : x;
+            v[nv++] = k >= HALF && k != PTR ? g_bits(C, I64, x) : x;
         }
     }
     /* the buffer begins with the bytes used and its size, both 32 bits */
@@ -812,6 +845,19 @@ static int g_builtin(CC *C, Node *n) {
         for (i = 0; i < 3; i++) r = g_sel(C, I64, g_cmp(C, O_EQ, I32, x, g_int(C, I32, i)), g_wi(C, (int)n->i, i), r);
         return r;
     }
+    case B_WAVE: {
+        int w = (int)n->i, mt = w == W_BARRIER ? 0 : ir_type(n->ty->kind);
+        Ins *p;
+        C->waves = C->barrier = 1;
+        x = a ? gx(C, a) : 0;
+        if (w == W_BARRIER) { g_ins(C, I_WAVE, 0, 0, 0, 0, 0)->sub = W_BARRIER; return 0; }
+        y = w == W_CAST ? gx(C, a->next) : 0;
+        if (w == W_ALL || w == W_ANY) { x = g_cmp(C, O_NE, I32, x, g_int(C, I32, 0)); w = w == W_ALL ? W_MIN : W_MAX; }
+        r = g_regs(C, mt, 1);
+        p = g_ins(C, I_WAVE, ir_class(mt), r, x, y, 0);
+        p->mt = (uint8_t)mt; p->sub = (uint8_t)w;
+        return r;
+    }
     case B_SUBGROUP: C->subgroups = 1; return g_int(C, I32, 0);
     case B_BARRIER: gx(C, a); g_barrier(C, a->op == N_ICONST ? a->i : 3); return 0;
     case B_FENCE: gx(C, a); g_ins(C, I_FENCE, 0, 0, 0, 0, 0)->u.i = a->op == N_ICONST ? a->i : 3; return 0;
@@ -824,23 +870,24 @@ static int g_builtin(CC *C, Node *n) {
         r = g_op(C, O_AND, I32, k >= LONG ? g_cvt(C, I64, I32, g_op(C, O_SHR, U64, r, g_int(C, I32, y))) : g_op(C, O_SHR, U32, r, g_int(C, I32, y)), g_int(C, I32, 1));
         return r;
     case B_VLOAD: case B_VLOADH: case B_VSTORE: case B_VSTOREH: {
-        int st = n->sub == B_VSTORE || n->sub == B_VSTOREH, half = n->sub == B_VLOADH || n->sub == B_VSTOREH, v = 0, as, mt, vol;
+        int st = n->sub == B_VSTORE || n->sub == B_VSTOREH, half = n->sub == B_VLOADH || n->sub == B_VSTOREH, call, v = 0, as, mt, vol;
         Type *ty = st ? a->ty : n->ty, *pt;
         if (st) { v = gx(C, a); a = b; b = c; }
         pt = b->ty->base;
         as = pt->as; vol = (pt->q & Q_VOLATILE) != 0;
         k = ty_elem(ty)->kind;
-        mt = half ? U16 : ir_type(pt->kind);
+        call = half && st && (k != FLOAT || n->i != RND_RTE);
+        mt = call ? U16 : half ? F16 : ir_type(pt->kind);
         lanes = g_n(ty);
         x = gx(C, a);
         y = gx(C, b);
         y = g_op(C, O_ADD, U64, y, g_op(C, O_MUL, U64, x, g_int(C, I64, n->label * ir_size(mt))));
         r = st ? 0 : g_regs(C, ir_type(k), lanes);
         for (i = 0; i < lanes; i++) {
-            if (st) g_store1(C, mt, as, y, i * ir_size(mt), half ? g_scalarcall(C, n->tok, n->sym, v + i, g_int(C, I32, n->i), 0) : v + i, vol);
+            if (st) g_store1(C, mt, as, y, i * ir_size(mt), call ? g_scalarcall(C, n->tok, n->sym, v + i, g_int(C, I32, n->i), 0) : v + i, vol);
             else {
                 z = g_load1(C, mt, as, y, i * ir_size(mt), vol);
-                g_mov(C, ir_type(k), r + i, half ? g_scalarcall(C, n->tok, n->sym, z, 0, 0) : z);
+                g_mov(C, ir_type(k), r + i, z);
             }
         }
         return r;
@@ -1004,7 +1051,8 @@ static int gx(CC *C, Node *n) { /* the value of n: its first register */
         if (ir_size(from) == ir_size(t)) {
             r = g_regs(C, t, lanes);
             for (i = 0; i < lanes; i++) {
-                if (i >= src) { if (t >= F32) g_ins(C, I_FCONST, t, r + i, 0, 0, 0); else g_ins(C, I_ICONST, ir_class(t), r + i, 0, 0, 0); } /* vec3 to vec4 */
+                if (i >= src) { if (t >= F32) g_ins(C, I_FCONST, ir_class(t), r + i, 0, 0, 0); else g_ins(C, I_ICONST, ir_class(t), r + i, 0, 0, 0); } /* vec3 to vec4 */
+                else if (from == F16 || t == F16) g_mov(C, t, r + i, from == t ? a + i : t == F16 ? g_h2f(C, g_ext(C, U16, a + i)) : g_ext(C, t, g_f2h(C, a + i)));
                 else g_mov(C, t, r + i, ir_class(from) != ir_class(t) ? g_bits(C, t, a + i) : g_ext(C, t, a + i));
             }
             return r;
@@ -1166,20 +1214,25 @@ static void g_setsp(CC *C, Sym *vla) { /* gives back the memory of arrays of var
 static void g_stmt(CC *C, Node *n) {
     int brk = C->brk, cont = C->cont, top, l;
     struct Eh *be = C->brkeh, *ce = C->conteh;
-    for (; n; n = n->next) switch (n->op) {
+    for (; n; n = n->next) {
+    if (C->debug && n->op != S_BLOCK && n->op != S_CASE && n->op != S_LABEL) dw_at(C, n->tok);
+    switch (n->op) {
     case S_EXPR: if (n->a->ty->kind == STRUCT) g_struct(C, n->a); else gx(C, n->a); break;
-    case S_BLOCK:
+    case S_BLOCK: {
+        int up = n->sub ? dw_open(C) : -1;
         if (C->cx) {
             struct Eh *e = C->eh, *re = C->reteh;
             int lab = C->retlab;
-            if ((n->label == 1 && C->basevar) || (n->label == 2 && !C->basevar)) break; /* only for complete objects, or for base classes */
+            if ((n->label == 1 && C->basevar) || (n->label == 2 && !C->basevar)) { if (up >= 0) dw_close(C, up); break; } /* only for complete objects, or for base classes */
             if (n->label == 3) { C->retlab = g_label(C); C->reteh = e; } /* the body of a destructor */
             g_stmt(C, n->a);
             gc_pop(C, e);
             if (n->label == 3) { g_place(C, C->retlab); C->retlab = lab; C->reteh = re; }
         } else g_stmt(C, n->a);
         if (n->post) g_setsp(C, n->vla);
+        if (up >= 0) dw_close(C, up);
         break;
+    }
     case G_TRY: gc_try(C, n); break;
     case S_ASM: g_asm(C, n); break;
     case S_DECL: if (C->cx) { gc_decl(C, n); break; } g_var(C, n->sym); if (n->sym->hasinit) g_init(C, n->sym); break;
@@ -1190,7 +1243,8 @@ static void g_stmt(CC *C, Node *n) {
         if (n->c) { int e = g_label(C); g_jmp(C, e); g_place(C, l); g_stmt(C, n->c); l = e; }
         g_place(C, l);
         break;
-    case S_LOOP:
+    case S_LOOP: {
+        int up = n->d ? dw_open(C) : -1;
         g_stmt(C, n->d);
         top = g_label(C);
         C->brk = g_label(C);
@@ -1201,12 +1255,15 @@ static void g_stmt(CC *C, Node *n) {
         g_stmt(C, n->b);
         g_place(C, C->cont);
         g_setsp(C, n->vla);
+        if (C->debug) dw_at(C, n->c && n->c->tok ? n->c->tok : n->tok);
         if (n->c) { if (n->c->ty->kind == STRUCT) g_struct(C, n->c); else gx(C, n->c); }
         if (n->a) g_branch(C, n->a, top, 1); else g_jmp(C, top);
         g_place(C, C->brk);
         g_setsp(C, n->vla);
         C->brk = brk; C->cont = cont; C->brkeh = be; C->conteh = ce;
+        if (up >= 0) dw_close(C, up);
         break;
+    }
     case S_SWITCH: {
         Node *p;
         int v = gx(C, n->a), t = ir_type(n->a->ty->kind);
@@ -1241,6 +1298,7 @@ static void g_stmt(CC *C, Node *n) {
         g_jmp(C, C->retlab);
         break;
     }
+    }
 }
 
 /* ---- kernels ---- */
@@ -1264,7 +1322,7 @@ static void g_kernel(CC *C, Sym *fn) {
     K->attrs = fn->attrs ? fn->attrs : "";
     memcpy(K->reqd, fn->reqd, sizeof K->reqd);
     memcpy(K->hint, fn->hint, sizeof K->hint);
-    C->localsize = C->barrier = C->printfs = C->groupmem = C->subgroups = 0;
+    C->localsize = C->barrier = C->printfs = C->groupmem = C->subgroups = C->waves = 0;
     for (p = fn->params; p; p = p->next) K->nparam++;
     K->param = cc_alloc(C, (size_t)(K->nparam + 1) * sizeof *K->param);
     fn->busy = 1;
@@ -1306,7 +1364,12 @@ static void g_kernel(CC *C, Sym *fn) {
             mt = g_t(ty);
             n = g_n(ty);
             r = g_regs(C, mt, n);
-            for (j = 0; j < n; j++) { Ins *x = g_ins(C, I_ARG, ir_class(mt), r + j, 0, 0, 0); x->mt = (uint8_t)mt; x->u.i = at + j * ir_size(mt); }
+            for (j = 0; j < n; j++) {
+                int half = mt == F16, to = half ? g_regs(C, I32, 1) : r + j;
+                Ins *x = g_ins(C, I_ARG, half ? I32 : ir_class(mt), to, 0, 0, 0);
+                x->mt = (uint8_t)(half ? U16 : mt); x->u.i = at + j * ir_size(mt);
+                if (half) g_ins(C, I_H2F, F32, r + j, to, 0, 0);
+            }
             if (q->isptr && q->as == RH_LOCAL) {
                 int base = g_regs(C, U64, 1);
                 g_ins(C, I_LOCAL, I64, base, 0, 0, 0);
@@ -1328,6 +1391,7 @@ static void g_kernel(CC *C, Sym *fn) {
     K->localsize = ALIGN(C->localsize, 16);
     K->barrier = C->barrier;
     K->subgroups = C->subgroups;
+    K->waves = C->waves;
     K->uses_printf = C->printfs;
     for (i = 0; i < f->nslot; i++) priv = ALIGN(priv, f->slot[i].align) + f->slot[i].size;
     K->privsize = (int)priv;

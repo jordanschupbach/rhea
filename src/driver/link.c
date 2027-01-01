@@ -1,6 +1,6 @@
 /* Links ELF object files for x86-64 Linux. Everything is position independent and
    bound at the start; offsets in the file are equal to addresses. Debug information
-   is left out. .eh_frame, which exceptions need, gets an index (.eh_frame_hdr). */
+   comes last, and has no addresses. .eh_frame, which exceptions need, gets an index (.eh_frame_hdr). */
 #include "../cc/elf.h"
 #include "link.h"
 #include <errno.h>
@@ -12,12 +12,15 @@
 #include <unistd.h>
 
 enum { S_INTERP, S_HASH, S_DYNSYM, S_DYNSTR, S_VERSYM, S_VERDEF, S_VERNEED, S_RELA, S_RODATA, S_EHFRAME, S_EHHDR, S_INIT, S_PLT, S_TEXT, S_FINI,
-       S_TDATA, S_TBSS, S_PREINIT, S_INITARR, S_FINIARR, S_RELRO, S_DYNAMIC, S_GOT, S_DATA, S_BSS, S_SYMTAB, S_STRTAB, S_SHSTR, S_COUNT };
+       S_TDATA, S_TBSS, S_PREINIT, S_INITARR, S_FINIARR, S_RELRO, S_DYNAMIC, S_GOT, S_DATA, S_BSS, S_SYMTAB, S_STRTAB, S_SHSTR, S_DEBUG, S_COUNT = S_DEBUG + 13 };
 static const struct { const char *name; int type, flags, entsize; } desc[S_COUNT] = {
     {".interp", SHT_PROGBITS_, SHF_A, 0}, {".hash", SHT_HASH_, SHF_A, 4}, {".dynsym", SHT_DYNSYM_, SHF_A, 24}, {".dynstr", SHT_STRTAB_, SHF_A, 0}, {".gnu.version", SHT_VERSYM_, SHF_A, 2}, {".gnu.version_d", SHT_VERDEF_, SHF_A, 0}, {".gnu.version_r", SHT_VERNEED_, SHF_A, 0},
     {".rela.dyn", SHT_RELA_, SHF_A, 24}, {".rodata", SHT_PROGBITS_, SHF_A, 0}, {".eh_frame", SHT_PROGBITS_, SHF_A, 0}, {".eh_frame_hdr", SHT_PROGBITS_, SHF_A, 0}, {".init", SHT_PROGBITS_, SHF_A | SHF_X, 0}, {".plt", SHT_PROGBITS_, SHF_A | SHF_X, 0}, {".text", SHT_PROGBITS_, SHF_A | SHF_X, 0}, {".fini", SHT_PROGBITS_, SHF_A | SHF_X, 0},
     {".tdata", SHT_PROGBITS_, SHF_A | SHF_W | SHF_TLS_, 0}, {".tbss", SHT_NOBITS_, SHF_A | SHF_W | SHF_TLS_, 0}, {".preinit_array", 16, SHF_A | SHF_W, 8}, {".init_array", SHT_INIT_ARRAY_, SHF_A | SHF_W, 8}, {".fini_array", SHT_FINI_ARRAY_, SHF_A | SHF_W, 8}, {".data.rel.ro", SHT_PROGBITS_, SHF_A | SHF_W, 0},
-    {".dynamic", SHT_DYNAMIC_, SHF_A | SHF_W, 16}, {".got", SHT_PROGBITS_, SHF_A | SHF_W, 8}, {".data", SHT_PROGBITS_, SHF_A | SHF_W, 0}, {".bss", SHT_NOBITS_, SHF_A | SHF_W, 0}, {".symtab", SHT_SYMTAB_, 0, 24}, {".strtab", SHT_STRTAB_, 0, 0}, {".shstrtab", SHT_STRTAB_, 0, 0}};
+    {".dynamic", SHT_DYNAMIC_, SHF_A | SHF_W, 16}, {".got", SHT_PROGBITS_, SHF_A | SHF_W, 8}, {".data", SHT_PROGBITS_, SHF_A | SHF_W, 0}, {".bss", SHT_NOBITS_, SHF_A | SHF_W, 0}, {".symtab", SHT_SYMTAB_, 0, 24}, {".strtab", SHT_STRTAB_, 0, 0}, {".shstrtab", SHT_STRTAB_, 0, 0},
+    {".debug_info", SHT_PROGBITS_, 0, 0}, {".debug_abbrev", SHT_PROGBITS_, 0, 0}, {".debug_line", SHT_PROGBITS_, 0, 0}, {".debug_str", SHT_PROGBITS_, 0, 0}, {".debug_line_str", SHT_PROGBITS_, 0, 0},
+    {".debug_aranges", SHT_PROGBITS_, 0, 0}, {".debug_ranges", SHT_PROGBITS_, 0, 0}, {".debug_rnglists", SHT_PROGBITS_, 0, 0}, {".debug_loc", SHT_PROGBITS_, 0, 0}, {".debug_loclists", SHT_PROGBITS_, 0, 0},
+    {".debug_addr", SHT_PROGBITS_, 0, 0}, {".debug_str_offsets", SHT_PROGBITS_, 0, 0}, {".debug_types", SHT_PROGBITS_, 0, 0}};
 
 typedef struct { char *p; size_t n, cap; } Buf;
 typedef struct Obj { struct Obj *next; const char *name; char *p; size_t n; EHdr *h; EShdr *sh; ESym *sym; const char *str; int nsym, first, *map; int *out; uint64_t *at; } Obj;
@@ -109,6 +112,8 @@ static const char *part(const char *s) { const char *e = strrchr(s, '/'); return
 
 static int section(Obj *o, EShdr *h) { /* the section of the output it goes to, or -1 */
     const char *n = o->p + o->sh[o->h->shstrndx].offset + h->name;
+    int i;
+    if (!strncmp(n, ".debug_", 7) && !(h->flags & (SHF_A | 0x800))) for (i = S_DEBUG; i < S_COUNT; i++) if (!strcmp(n, desc[i].name)) return i; /* 0x800: compressed */
     if (!(h->flags & SHF_A) || h->type == SHT_NOTE_ || !strncmp(n, ".note", 5)) return -1;
     if (!strcmp(n, ".eh_frame")) return S_EHFRAME;
     if (h->flags & SHF_TLS_) return h->type == SHT_NOBITS_ ? S_TBSS : S_TDATA;
@@ -495,6 +500,7 @@ static void scan(Link *L) { /* what the relocations need */
         Target t = target(L, x.o, r->info);
         int type = (int)(uint32_t)r->info, sec = x.o->out[x.o->sh[x.sec - 1].info];
         const char *name = t.s ? t.s->name : "a local symbol";
+        if (sec >= S_DEBUG) break;
         switch (type) {
         case 0: break;
         case R64:
@@ -772,6 +778,11 @@ int link_write(Link *L, const char *out) {
         uint64_t off = x.o->at[si] + r->offset, P = L->addr[sec] + off, S = t_value(L, x.o, &t), A = (uint64_t)r->add, G = L->addr[S_GOT], w = 0;
         char *p = L->s[sec].p + off;
         int32_t n;
+        if (sec >= S_DEBUG) { /* what is not in the file is 0 */
+            w = (t.s ? !own(t.s) : t.y->shndx != SHN_ABS_ && x.o->out[t.y->shndx] < 0) ? 0 : S + A;
+            if (type) memcpy(p, &w, type == R64 || type == RDTPOFF64 ? 8 : 4);
+            continue;
+        }
         switch (type) {
         case 0: continue;
         case R64:
@@ -857,7 +868,7 @@ int link_write(Link *L, const char *out) {
         EPhdr ph[10];
         EHdr h;
         EShdr sh[S_COUNT + 1];
-        int n = 0, first = L->align[S_SYMTAB];
+        int n = 0, first = L->align[S_SYMTAB], nsec = (L->s[S_DEBUG].n ? S_COUNT : S_DEBUG) + 1;
         memset(ph, 0, sizeof ph);
         memset(&h, 0, sizeof h);
         memset(sh, 0, sizeof sh);
@@ -872,7 +883,7 @@ int link_write(Link *L, const char *out) {
         PH(0x6474e551, 6, 0, 0, 0, 16);
         if (L->nfde) PH(0x6474e550, 4, L->addr[S_EHHDR], L->size[S_EHHDR], L->size[S_EHHDR], 4);
         PH(0x6474e552, 4, L->addr[S_TDATA], relro_end - L->addr[S_TDATA], up(relro_end, 4096) - L->addr[S_TDATA], 1);
-        for (i = 0; i < S_COUNT; i++) {
+        for (i = 0; i < nsec - 1; i++) {
             EShdr *s = &sh[i + 1];
             s->name = (uint32_t)(L->s[S_SHSTR].n + (i == 0));
             if (!i) put(&L->s[S_SHSTR], "", 1);
@@ -888,11 +899,12 @@ int link_write(Link *L, const char *out) {
             if (!s->size && i <= S_BSS) s->type = desc[i].type == SHT_NOBITS_ ? SHT_NOBITS_ : SHT_PROGBITS_; /* tools expect more of the others */
         }
         for (i = S_SYMTAB; i <= S_SHSTR; i++) { put(&file, NULL, up(file.n, 8) - file.n); sh[i + 1].offset = file.n; sh[i + 1].size = L->s[i].n; sh[i + 1].align = i == S_SYMTAB ? 8 : 1; put(&file, L->s[i].p, L->s[i].n); }
+        for (i = S_DEBUG; i < S_COUNT; i++) { sh[i + 1].offset = file.n; sh[i + 1].size = L->s[i].n; sh[i + 1].align = 1; put(&file, L->s[i].p, L->s[i].n); }
         put(&file, NULL, up(file.n, 8) - file.n);
         memcpy(h.ident, "\177ELF\2\1\1", 7);
-        h.type = E_DYN; h.machine = E_X64; h.version = 1; h.phoff = sizeof h; h.shoff = file.n; h.ehsize = sizeof h; h.phentsize = sizeof *ph; h.phnum = (uint16_t)n; h.shentsize = sizeof *sh; h.shnum = S_COUNT + 1; h.shstrndx = S_SHSTR + 1;
+        h.type = E_DYN; h.machine = E_X64; h.version = 1; h.phoff = sizeof h; h.shoff = file.n; h.ehsize = sizeof h; h.phentsize = sizeof *ph; h.phnum = (uint16_t)n; h.shentsize = sizeof *sh; h.shnum = (uint16_t)nsec; h.shstrndx = S_SHSTR + 1;
         if (!L->o.shared) { k = sym_find(L, L->o.entry ? L->o.entry : "_start"); if (k < 0 || !own(&L->sym[k])) fail("there is no '%s' to begin with", L->o.entry ? L->o.entry : "_start"); h.entry = value(L, &L->sym[k]); }
-        put(&file, sh, sizeof sh);
+        put(&file, sh, (size_t)nsec * sizeof *sh);
         memcpy(file.p, &h, sizeof h);
         memcpy(file.p + sizeof h, ph, sizeof ph);
     }

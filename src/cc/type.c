@@ -70,8 +70,8 @@ static Type *ty_ptr(CC *C, Type *t) { return ty_new(C, PTR, t); }
 
 static int ty_is128(const Type *t) { return t->kind == INT128 || t->kind == UINT128; }
 static int ty_isint(const Type *t) { return (t->kind >= BOOL && t->kind <= ULONG) || ty_is128(t); }
-static int ty_isflo(const Type *t) { return t->kind == FLOAT || t->kind == DOUBLE || t->kind == LDBL; }
-static int ty_isarith(const Type *t) { return (t->kind >= BOOL && t->kind <= DOUBLE && t->kind != HALF) || t->kind >= LDBL; }
+static int ty_isflo(const Type *t) { return t->kind == FLOAT || t->kind == DOUBLE || t->kind == HALF || t->kind == LDBL; }
+static int ty_isarith(const Type *t) { return (t->kind >= BOOL && t->kind <= DOUBLE) || t->kind >= LDBL; }
 static int ty_isscalar(const Type *t) { return ty_isarith(t) || t->kind == PTR; }
 static int ty_isuns(int k) { return k == BOOL || k == UCHAR || k == USHORT || k == UINT || k == ULONG || k == PTR || k == UINT128; }
 static Type *ty_elem(Type *t) { return t->kind == VEC ? t->base : t; }
@@ -168,9 +168,31 @@ static Node *nd_int(CC *C, Tok *t, Type *ty, int64_t v) {
     return n;
 }
 static Node *nd_cplx(CC *C, Tok *t, Type *base, Node *re, Node *im) { return nd_new(C, N_CPLX, t, ty_new(C, CPLX, base), re, im); }
+static double half_near(double x) { /* the nearest value that half has */
+    double a = fabs(x), r;
+    int e;
+    if (!isfinite(x) || x == 0) return x;
+    if (a >= 65520) return copysign(INFINITY, x);
+    frexp(a, &e);
+    if (e < -13) e = -13;
+    a = ldexp(a, 11 - e);
+    r = floor(a);
+    if (a - r > 0.5 || (a - r == 0.5 && fmod(r, 2) != 0)) r++;
+    return copysign(ldexp(r, e - 11), x);
+}
+static unsigned half_bits(double x) { /* of a value that half has */
+    double a = fabs(x);
+    unsigned s = signbit(x) ? 0x8000 : 0;
+    int e;
+    if (x != x) return 0x7e00;
+    if (a > 65504) return s | 0x7c00;
+    if (a < 0x1p-14) return s | (unsigned)ldexp(a, 24);
+    frexp(a, &e);
+    return s | (unsigned)((e + 13) * 1024 + (int)ldexp(a, 11 - e));
+}
 static Node *nd_flo(CC *C, Tok *t, Type *ty, long double v) {
     Node *n = nd_new(C, N_FCONST, t, ty, NULL, NULL);
-    n->f = ty->kind == FLOAT ? (float)v : ty->kind == LDBL ? v : (double)v;
+    n->f = ty->kind == FLOAT ? (float)v : ty->kind == HALF ? half_near((double)v) : ty->kind == LDBL ? v : (double)v;
     return n;
 }
 
@@ -243,7 +265,6 @@ static Node *nd_rval(CC *C, Node *n) {
         k->ty = ty_ptr(C, n->ty);
         return k;
     }
-    if (n->ty->kind == HALF) cc_error(C, n->tok, "half values can only be used through vload_half and vstore_half");
     if (n->op == N_VAR && n->sym->isglobal && n->sym->hasinit && n->ty->q & Q_CONST && !(n->ty->q & Q_VOLATILE) && ty_isarith(n->ty) && n->sym->init && nd_isconst(n->sym->init->n)) {
         Node *k = NEW(C, Node); /* a constant variable */
         *k = *n->sym->init->n;

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifndef RHEA_DEFAULT_CXX_INCLUDE /* see CMakeLists.txt */
 #define RHEA_DEFAULT_CXX_INCLUDE ""
@@ -70,7 +71,7 @@ int host_main(int argc, char **argv) {
     List arg = {0}, user = {0}, sys = {0}, after = {0}, dirs = {0}, in = {0}, rpath = {0}, objs = {0}, ldirs = {0};
     char *defs = join("", "", "");
     const char *out = NULL, *dep = NULL, *target = NULL, *env, *libs;
-    int i, mode = 0, md = 0, status = 0, nostdlib = 0, nostdinc = 0, nsrc = 0, lang = 0, cxx;
+    int i, mode = 0, md = 0, status = 0, nostdlib = 0, nostdinc = 0, nsrc = 0, lang = 0, level = 0, cxx;
     LinkOptions lo;
     rh_HostOptions o;
     Link *L = NULL;
@@ -108,7 +109,8 @@ int host_main(int argc, char **argv) {
         else if (!strcmp(a, "-nostdlib")) nostdlib = 1;
         else if (!strcmp(a, "-nostdinc")) nostdinc = 1;
         else if (!strcmp(a, "-w")) o.nowarn = 1;
-        else if (!strncmp(a, "-O", 2)) o.noopt = a[2] == '0';
+        else if (!strncmp(a, "-O", 2)) { o.noopt = a[2] == '0'; level = 1; }
+        else if (!strncmp(a, "-g", 2) && strcmp(a, "-gz") && strncmp(a, "-gz=", 4)) o.debug = strcmp(a, "-g0") != 0;
         else if (!strcmp(a, "-Werror")) o.werror = 1;
         else if (!strcmp(a, "-soname")) lo.soname = v;
         else if (!strcmp(a, "-e")) lo.entry = v;
@@ -139,6 +141,7 @@ int host_main(int argc, char **argv) {
             if (!strncmp(a, "-fsanitize", 10)) { fputs("rhea: sanitizers are not supported\n", stderr); return 1; }
         } else { fprintf(stderr, "rhea: unknown option '%s'\n", a); return 1; }
     }
+    if (o.debug) { if (!level) o.noopt = 1; o.debug = 1 + o.noopt; o.dir = getcwd(NULL, 0); } /* like other compilers: without -O the variables can be looked at */
     if (!in.n) { fputs("rhea: no input files\n", stderr); return 1; }
     if (out && mode == 'c' && nsrc > 1) { fputs("rhea: -o cannot name the output of several files\n", stderr); return 1; }
     /* where headers and libraries are: options, the environment, the place found when rhea was built, the usual one */

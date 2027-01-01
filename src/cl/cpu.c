@@ -436,7 +436,12 @@ static int cpu_fill(cl_device_id d, uint64_t dst, const void *pat, size_t ps, si
     return CL_SUCCESS;
 }
 
-static const DevOps cpu_ops = {cpu_build, cpu_unbuild, cpu_alloc, cpu_free, cpu_write, cpu_read, cpu_copy, cpu_fill, cpu_run, NULL, cpu_maxgroup};
+static int cpu_quick(Launch *l) { /* what our own code can do has its private memory elsewhere */
+    const NativeProgram *p = l->native;
+    return p->simd && l->local[0] > 1 && l->local[0] % (size_t)p->lanes == 0 && p->simd[3 * l->index + SIMD_FULL].fn != NULL;
+}
+
+static const DevOps cpu_ops = {cpu_build, cpu_unbuild, cpu_alloc, cpu_free, cpu_write, cpu_read, cpu_copy, cpu_fill, cpu_run, NULL, cpu_maxgroup, NULL, cpu_quick};
 
 static unsigned long sysnum(const char *path, unsigned long other) { /* the number in a file, with K or M after it */
     FILE *f = fopen(path, "r");

@@ -371,7 +371,7 @@ enum {
     RCC_PHI, RCC_LOAD,
     /* operations with side effects */
     RCC_PARAM, RCC_STORE, RCC_MCOPY, RCC_MZERO, RCC_CALL, RCC_ALLOCA, RCC_GETSP, RCC_SETSP,
-    RCC_TRAP, RCC_FENCE, RCC_ATOM /* imm: RCC_AT_..; a address, b value, c what a CAS expects */,
+    RCC_TRAP, RCC_FENCE /* imm: 1 no instruction, 2 a pause in a loop that waits */, RCC_ATOM /* imm: RCC_AT_..; a address, b value, c what a CAS expects */,
     /* terminators */
     RCC_JMP, RCC_BR, RCC_SWITCH, RCC_IGOTO, RCC_INVOKE /* C++: a jump; if the call before it throws, succ[1] */, RCC_RET
 };
@@ -939,9 +939,15 @@ static void RCC_error(RCC_State *S, uint32_t loc, const char *fmt, ...) {
     abort();
 }
 
+/* Is this in a system header, or from a macro of one? */
+static int RCC_insys(RCC_State *S, uint32_t loc) {
+    RCC_File *f = RCC_file_at(S, loc);
+    return !f || f->sys || (S->tok.fl & RCC_F_SYS && S->tok.loc == loc);
+}
+
 static void RCC_warn(RCC_State *S, uint32_t loc, const char *fmt, ...) {
     va_list ap;
-    if (S->nowarn) return;
+    if (S->nowarn || (loc && RCC_insys(S, loc))) return; /* others wrote the system's headers */
     va_start(ap, fmt);
     RCC_report(S, loc, S->werror ? "error" : "warning", fmt, ap);
     va_end(ap);
@@ -953,12 +959,6 @@ static void RCC_pututf8(RCC_State *S, RCC_Buf *b, uint32_t c) {
     int n = c < 0x80 ? 0 : c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
     RCC_putint(S, b, n ? ((0xf0u << (3 - n)) & 0xff) | c >> 6 * n : c, 1);
     while (n--) RCC_putint(S, b, 0x80 | (c >> 6 * n & 63), 1);
-}
-
-/* Is this in a system header, or from a macro of one? */
-static int RCC_insys(RCC_State *S, uint32_t loc) {
-    RCC_File *f = RCC_file_at(S, loc);
-    return !f || f->sys || (S->tok.fl & RCC_F_SYS && S->tok.loc == loc);
 }
 
 /* Refuses what version c of C, or cxx of C++, introduced if an older one is in
@@ -2630,6 +2630,8 @@ static const char RCC_predef[] =
     "#define __GNUC__ 4\n#define __GNUC_PATCHLEVEL__ 1\n"
     "#define __CHAR_BIT__ 8\n#define __SCHAR_MAX__ 127\n#define __SHRT_MAX__ 32767\n"
     "#define __INTMAX_MAX__ 9223372036854775807L\n#define __UINTMAX_MAX__ 18446744073709551615UL\n#define __INT_MAX__ 2147483647\n#define __LONG_LONG_MAX__ 9223372036854775807LL\n"
+    "#define __INT8_MAX__ 127\n#define __INT16_MAX__ 32767\n#define __INT32_MAX__ 2147483647\n"
+    "#define __UINT8_MAX__ 255\n#define __UINT16_MAX__ 65535\n#define __UINT32_MAX__ 4294967295U\n"
     "#define __SIZEOF_SHORT__ 2\n#define __SIZEOF_INT__ 4\n#define __SIZEOF_LONG_LONG__ 8\n"
     "#define __SIZEOF_POINTER__ 8\n#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_PTRDIFF_T__ 8\n"
     "#define __SIZEOF_FLOAT__ 4\n#define __SIZEOF_DOUBLE__ 8\n"
@@ -2821,8 +2823,10 @@ static void RCC_target_defs(RCC_State *S, RCC_Buf *b) {
                          "#define __PTRDIFF_TYPE__ long int\n#define __INTPTR_TYPE__ long int\n#define __UINTPTR_TYPE__ long unsigned int\n"
                        : "#define __LONG_MAX__ 2147483647L\n#define __SIZEOF_LONG__ 4\n#define __LONG_WIDTH__ 32\n#define __SIZE_TYPE__ long long unsigned int\n"
                          "#define __PTRDIFF_TYPE__ long long int\n#define __INTPTR_TYPE__ long long int\n#define __UINTPTR_TYPE__ long long unsigned int\n");
-    RCC_puts(S, b, l64 && S->os == RCC_LINUX ? "#define __INT64_TYPE__ long int\n#define __UINT64_TYPE__ long unsigned int\n#define __INTMAX_TYPE__ long int\n#define __UINTMAX_TYPE__ long unsigned int\n#define __INT64_C(c) c##L\n#define __UINT64_C(c) c##UL\n"
-                                             : "#define __INT64_TYPE__ long long int\n#define __UINT64_TYPE__ long long unsigned int\n");
+    RCC_puts(S, b, l64 && S->os == RCC_LINUX ? "#define __INT64_TYPE__ long int\n#define __UINT64_TYPE__ long unsigned int\n#define __INTMAX_TYPE__ long int\n#define __UINTMAX_TYPE__ long unsigned int\n#define __INT64_C(c) c##L\n#define __UINT64_C(c) c##UL\n#define __INT64_MAX__ 9223372036854775807L\n#define __UINT64_MAX__ 18446744073709551615UL\n"
+                                             : "#define __INT64_TYPE__ long long int\n#define __UINT64_TYPE__ long long unsigned int\n#define __INT64_MAX__ 9223372036854775807LL\n#define __UINT64_MAX__ 18446744073709551615ULL\n");
+    RCC_puts(S, b, l64 ? "#define __SIZE_MAX__ 18446744073709551615UL\n#define __PTRDIFF_MAX__ 9223372036854775807L\n#define __INTPTR_MAX__ 9223372036854775807L\n#define __UINTPTR_MAX__ 18446744073709551615UL\n"
+                       : "#define __SIZE_MAX__ 18446744073709551615ULL\n#define __PTRDIFF_MAX__ 9223372036854775807LL\n#define __INTPTR_MAX__ 9223372036854775807LL\n#define __UINTPTR_MAX__ 18446744073709551615ULL\n");
     if (S->os == RCC_MACOS) RCC_puts(S, b, "#define __INTMAX_TYPE__ long int\n#define __UINTMAX_TYPE__ long unsigned int\n");
     if (S->os == RCC_WINDOWS) RCC_puts(S, b, "#define __INTMAX_TYPE__ long long int\n#define __UINTMAX_TYPE__ long long unsigned int\n#define __WCHAR_TYPE__ unsigned short\n#define __WINT_TYPE__ unsigned short\n#define __SIZEOF_WCHAR_T__ 2\n");
     else RCC_puts(S, b, S->unsigned_char ? "#define __WCHAR_TYPE__ unsigned int\n#define __WINT_TYPE__ unsigned int\n#define __SIZEOF_WCHAR_T__ 4\n"
@@ -2930,6 +2934,11 @@ static int RCC_leaf(RCC_State *S, int op, int ty, int a, int64_t imm) {
     t.imm = imm;
     return S->leaftab[h] = RCC_newins(S, &t);
 }
+
+static int RCC_ldconst(RCC_State *S, long double f);
+
+/* Floating-point zero. A long double constant always lives in memory. */
+static int RCC_fzero(RCC_State *S, int ty) { return RCC_leaf(S, RCC_FCONST, ty, ty == RCC_LD ? RCC_ldconst(S, 0) : 0, 0); }
 
 static int RCC_iconst(RCC_State *S, int ty, int64_t v) {
     return RCC_leaf(S, RCC_ICONST, ty, 0, ty == RCC_I32 ? (int32_t)v : v);
@@ -3170,7 +3179,7 @@ static int RCC_simplify(RCC_State *S, RCC_Ins *t) {
     int64_t k;
     if (op == RCC_BITCAST) {
         a = RCC_I(t->a);
-        if (a->op == RCC_ICONST && !a->imm) return RCC_leaf(S, RCC_FCONST, ty, 0, 0);
+        if (a->op == RCC_ICONST && !a->imm) return RCC_fzero(S, ty);
         return a->op == RCC_BITCAST && RCC_I(a->a)->ty == ty ? a->a : 0;
     }
     if (RCC_EXT_VECTORS && op == RCC_VEC) return RCC_vecsimplify(S, t);
@@ -3908,7 +3917,6 @@ static int RCC_gen(RCC_State *S, RCC_Node *n);
 static RCC_Adr RCC_genaddr(RCC_State *S, RCC_Node *n);
 static int RCC_link(RCC_State *S, RCC_Decl *d);
 static int RCC_global(RCC_State *S, const char *name);
-static int RCC_ldconst(RCC_State *S, long double f);
 
 static RCC_Adr RCC_adr(int v, int64_t off) {
     RCC_Adr a;
@@ -3936,7 +3944,7 @@ static int RCC_intext(RCC_State *S, int v, int mt) {
 
 static int RCC_tobool(RCC_State *S, int v) {
     RCC_Ins *i = RCC_I(v);
-    if (RCC_isfp(i->ty)) return RCC_bin(S, RCC_FNE, RCC_I32, v, RCC_leaf(S, RCC_FCONST, i->ty, 0, 0));
+    if (RCC_isfp(i->ty)) return RCC_bin(S, RCC_FNE, RCC_I32, v, RCC_fzero(S, i->ty));
     if (RCC_iscmp(i->op)) return v;
     if (i->op == RCC_SLOT || (i->op == RCC_ADDR && S->lsym[i->a].bind != RCC_WEAK)) return RCC_iconst(S, RCC_I32, 1);
     return RCC_bin(S, RCC_NE, RCC_I32, v, RCC_iconst(S, i->ty, 0));
@@ -4283,7 +4291,10 @@ static int RCC_try_inline(RCC_State *S, RCC_Decl *d, RCC_GArg *g, int n, RCC_Typ
 
 /* Is d this function of the C library, and not another one of that name? */
 static int RCC_isclib(RCC_State *S, RCC_Decl *d, const char *name) {
-    return !strcmp(d->name->name, name) && !(d->defined & 1) && !d->is_static && !strcmp(S->lsym[RCC_link(S, d)].name + (S->os == RCC_MACOS), name);
+    int k;
+    if (strcmp(d->name->name, name) || d->defined & 1 || d->is_static) return 0;
+    k = RCC_link(S, d); /* it may move S->lsym */
+    return !strcmp(S->lsym[k].name + (S->os == RCC_MACOS), name);
 }
 
 static int RCC_gencall(RCC_State *S, RCC_Node *n) {
@@ -4480,7 +4491,7 @@ static void RCC_gencond(RCC_State *S, RCC_Node *n, int t, int e) {
     m = RCC_gen(S, n);
     if (RCC_isfp(RCC_I(m)->ty)) {
         if (RCC_I(m)->ty == RCC_LD && S->arch == RCC_ARM64)
-            m = RCC_bin(S, RCC_NE, RCC_I32, RCC_libcall(S, "__netf2", RCC_I32, m, RCC_leaf(S, RCC_FCONST, RCC_LD, 0, 0)), RCC_iconst(S, RCC_I32, 0));
+            m = RCC_bin(S, RCC_NE, RCC_I32, RCC_libcall(S, "__netf2", RCC_I32, m, RCC_fzero(S, RCC_LD)), RCC_iconst(S, RCC_I32, 0));
         else m = RCC_tobool(S, m);
     }
     RCC_br(S, m, t, e);
@@ -4560,7 +4571,7 @@ static int RCC_gen(RCC_State *S, RCC_Node *n) {
         v = RCC_gen(S, n->a);
         if (n->ty->kind == RCC_VOID || n->ty->kind >= RCC_ARRAY) return n->ty->kind == RCC_VOID ? 0 : v;
         if (n->ty->kind == RCC_BOOL && RCC_I(v)->ty == RCC_LD && S->arch == RCC_ARM64)
-            return RCC_bin(S, RCC_NE, RCC_I32, RCC_libcall(S, "__netf2", RCC_I32, v, RCC_leaf(S, RCC_FCONST, RCC_LD, 0, 0)), RCC_iconst(S, RCC_I32, 0));
+            return RCC_bin(S, RCC_NE, RCC_I32, RCC_libcall(S, "__netf2", RCC_I32, v, RCC_fzero(S, RCC_LD)), RCC_iconst(S, RCC_I32, 0));
         return RCC_convert(S, v, n->a->ty->kind >= RCC_ARRAY ? S->t_voidp : n->a->ty, n->ty);
     case RCC_N_ASSIGN:
         if (n->a->ty->quals & RCC_ATOMIC) {
@@ -4601,7 +4612,7 @@ static int RCC_gen(RCC_State *S, RCC_Node *n) {
     case RCC_N_LNOT:
         v = RCC_gen(S, n->a);
         if (RCC_I(v)->ty == RCC_LD && S->arch == RCC_ARM64)
-            return RCC_bin(S, RCC_EQ, RCC_I32, RCC_libcall(S, "__netf2", RCC_I32, v, RCC_leaf(S, RCC_FCONST, RCC_LD, 0, 0)), RCC_iconst(S, RCC_I32, 0));
+            return RCC_bin(S, RCC_EQ, RCC_I32, RCC_libcall(S, "__netf2", RCC_I32, v, RCC_fzero(S, RCC_LD)), RCC_iconst(S, RCC_I32, 0));
         return RCC_bin(S, RCC_EQ, RCC_I32, RCC_tobool(S, v), RCC_iconst(S, RCC_I32, 0));
     case RCC_N_COMMA: RCC_gen(S, n->a); return RCC_gen(S, n->b);
     case RCC_N_CPLX: {
@@ -5248,7 +5259,7 @@ static RCC_Node *RCC_number(RCC_State *S) {
     RCC_Tok *t = &S->tok;
     uint64_t v;
     int suf, dec, k;
-    char b[128], *e;
+    char small[128], *b = small, *e;
     for (k = t->len; k > 1 && (t->u.s[k - 1] | 32) >= 'f'; k--) /* GNU: 1.0i, 2if, 3Li */
         if (((t->u.s[k - 1] | 32) == 'i' && (k == t->len || t->u.s[k] != '6')) || (t->u.s[k - 1] | 32) == 'j') {
             RCC_Tok save = *t;
@@ -5278,8 +5289,8 @@ static RCC_Node *RCC_number(RCC_State *S) {
         }
         return RCC_num(S, &S->types[k], (int64_t)v);
     }
-    if (t->len > 120) RCC_error(S, t->loc, "number too long");
     if (t->len > 1 && (t->u.s[1] | 32) == 'x') RCC_since(S, t->loc, 1999, 2017, 1, "a hexadecimal floating constant");
+    if (t->len > 120) b = RCC_alloc(S, &S->tmp, (size_t)t->len + 1);
     memcpy(b, t->u.s, (size_t)t->len);
     b[t->len] = 0;
     k = b[t->len - 1] | 32;
@@ -5300,11 +5311,11 @@ enum {
     RCC_B_NONE, RCC_B_va_start, RCC_B_va_end, RCC_B_va_arg, RCC_B_va_copy, RCC_B_offsetof, RCC_B_expect, RCC_B_constant_p,
     RCC_B_alloca, RCC_B_unreachable, RCC_B_trap, RCC_B_types_compatible_p, RCC_B_choose_expr,
     RCC_B_frame_address, RCC_B_return_address, RCC_B_prefetch, RCC_B_object_size, RCC_B_atomic,
-    RCC_B_inf, RCC_B_inff, RCC_B_infl, RCC_B_nan, RCC_B_nanf, RCC_B_nanl, RCC_B_real, RCC_B_imag, RCC_B_complex,
+    RCC_B_inf, RCC_B_inff, RCC_B_infl, RCC_B_nan, RCC_B_nanf, RCC_B_nanl, RCC_B_real, RCC_B_imag, RCC_B_complex, RCC_B_pause,
     /* from here on: evaluated by RCC_genbuiltin */
     RCC_B_bswap16, RCC_B_bswap32, RCC_B_bswap64, RCC_B_clz, RCC_B_clzll, RCC_B_ctz, RCC_B_ctzll,
     RCC_B_add_overflow, RCC_B_sub_overflow, RCC_B_mul_overflow,
-    RCC_B_popcount, RCC_B_popcountll, RCC_B_ffs, RCC_B_abs, RCC_B_labs, RCC_B_llabs, RCC_B_isnan, RCC_B_isinf, RCC_B_isfinite, RCC_B_signbit, RCC_B_fabs, RCC_B_sqrt
+    RCC_B_popcount, RCC_B_popcountll, RCC_B_parity, RCC_B_parityll, RCC_B_ffs, RCC_B_abs, RCC_B_labs, RCC_B_llabs, RCC_B_isnan, RCC_B_isinf, RCC_B_isfinite, RCC_B_signbit, RCC_B_fabs, RCC_B_sqrt
 };
 
 static const struct { const char *name; int id; } RCC_builtins[] = {
@@ -5312,12 +5323,12 @@ static const struct { const char *name; int id; } RCC_builtins[] = {
     {"offsetof", RCC_B_offsetof}, {"expect", RCC_B_expect}, {"constant_p", RCC_B_constant_p}, {"alloca", RCC_B_alloca},
     {"unreachable", RCC_B_unreachable}, {"trap", RCC_B_trap}, {"types_compatible_p", RCC_B_types_compatible_p},
     {"choose_expr", RCC_B_choose_expr}, {"frame_address", RCC_B_frame_address}, {"return_address", RCC_B_return_address},
-    {"prefetch", RCC_B_prefetch}, {"object_size", RCC_B_object_size},
+    {"prefetch", RCC_B_prefetch}, {"object_size", RCC_B_object_size}, {"ia32_pause", RCC_B_pause},
     {"inf", RCC_B_inf}, {"inff", RCC_B_inff}, {"infl", RCC_B_infl}, {"huge_val", RCC_B_inf}, {"huge_valf", RCC_B_inff},
     {"huge_vall", RCC_B_infl}, {"nan", RCC_B_nan}, {"nanf", RCC_B_nanf}, {"nanl", RCC_B_nanl},
     {"bswap16", RCC_B_bswap16}, {"bswap32", RCC_B_bswap32}, {"bswap64", RCC_B_bswap64}, {"clz", RCC_B_clz},
     {"clzl", RCC_B_clzll}, {"clzll", RCC_B_clzll}, {"ctz", RCC_B_ctz}, {"ctzl", RCC_B_ctzll}, {"ctzll", RCC_B_ctzll},
-    {"popcount", RCC_B_popcount}, {"popcountl", RCC_B_popcountll}, {"popcountll", RCC_B_popcountll}, {"ffs", RCC_B_ffs},
+    {"popcount", RCC_B_popcount}, {"popcountl", RCC_B_popcountll}, {"popcountll", RCC_B_popcountll}, {"parity", RCC_B_parity}, {"parityl", RCC_B_parityll}, {"parityll", RCC_B_parityll}, {"ffs", RCC_B_ffs},
     {"abs", RCC_B_abs}, {"labs", RCC_B_labs}, {"llabs", RCC_B_llabs},
     {"isnan", RCC_B_isnan}, {"isinf", RCC_B_isinf}, {"isinf_sign", RCC_B_isinf}, {"isfinite", RCC_B_isfinite}, {"signbit", RCC_B_signbit},
     {"signbitf", RCC_B_signbit}, {"signbitl", RCC_B_signbit}, {"fabs", RCC_B_fabs}, {"fabsf", RCC_B_fabs}, {"fabsl", RCC_B_fabs},
@@ -5524,7 +5535,7 @@ static RCC_Node *RCC_builtin(RCC_State *S, int id, uint32_t loc) {
         n = RCC_flt(S, &S->types[id == RCC_B_nan ? RCC_DOUBLE : id == RCC_B_nanf ? RCC_FLOAT : RCC_LDOUBLE], -(zero / zero));
         break;
     }
-    case RCC_B_unreachable: case RCC_B_trap:
+    case RCC_B_unreachable: case RCC_B_trap: case RCC_B_pause:
         n = RCC_bnode(S, id, NULL);
         n->ty = &S->types[RCC_VOID];
         break;
@@ -5556,7 +5567,7 @@ static RCC_Node *RCC_builtin(RCC_State *S, int id, uint32_t loc) {
         if (id == RCC_B_bswap64) n->ty = &S->types[RCC_ULLONG];
         if (id == RCC_B_fabs || id == RCC_B_sqrt) n->ty = RCC_isflo(a->ty) ? a->ty->uq : &S->types[RCC_DOUBLE];
         if (id >= RCC_B_abs && id <= RCC_B_llabs) n->ty = &S->types[id == RCC_B_abs ? RCC_INT : id == RCC_B_labs ? RCC_LONG : RCC_LLONG];
-        t = id >= RCC_B_abs && id <= RCC_B_llabs ? n->ty : id == RCC_B_bswap64 || id == RCC_B_clzll || id == RCC_B_ctzll || id == RCC_B_popcountll ? &S->types[RCC_ULLONG]
+        t = id >= RCC_B_abs && id <= RCC_B_llabs ? n->ty : id == RCC_B_bswap64 || id == RCC_B_clzll || id == RCC_B_ctzll || id == RCC_B_popcountll || id == RCC_B_parityll ? &S->types[RCC_ULLONG]
             : id >= RCC_B_isnan ? (RCC_isflo(a->ty) ? a->ty->uq : &S->types[RCC_DOUBLE]) : &S->types[RCC_UINT];
         n->a = RCC_cast(S, a, t);
     }
@@ -5627,6 +5638,7 @@ static int RCC_genbuiltin(RCC_State *S, RCC_Node *n) {
         S->cur = 0;
         return 0;
     }
+    case RCC_B_pause: RCC_op(S, RCC_FENCE, 0, 0, 0, 2); return 0;
     case RCC_B_frame_address: return RCC_vaframe(S, 2);
     case RCC_B_return_address: return RCC_load(S, RCC_I64, RCC_vaframe(S, 2), 8, 0);
     case RCC_B_bswap16:
@@ -5635,6 +5647,7 @@ static int RCC_genbuiltin(RCC_State *S, RCC_Node *n) {
     case RCC_B_clz: case RCC_B_clzll: return RCC_op(S, RCC_CLZ, RCC_I32, v, 0, 0);
     case RCC_B_ctz: case RCC_B_ctzll: return RCC_op(S, RCC_CTZ, RCC_I32, v, 0, 0);
     case RCC_B_popcount: case RCC_B_popcountll: return RCC_popcount(S, v, ty);
+    case RCC_B_parity: case RCC_B_parityll: return RCC_bin(S, RCC_AND, RCC_I32, RCC_popcount(S, v, ty), RCC_iconst(S, RCC_I32, 1));
     case RCC_B_ffs: /* (ctz(x | 1 << 31) + 1) * (x != 0) */
         x = RCC_op(S, RCC_CTZ, RCC_I32, RCC_bin(S, RCC_OR, ty, v, RCC_iconst(S, ty, INT32_MIN)), 0, 0);
         x = RCC_bin(S, RCC_ADD, RCC_I32, x, RCC_iconst(S, RCC_I32, 1));
@@ -5643,9 +5656,13 @@ static int RCC_genbuiltin(RCC_State *S, RCC_Node *n) {
     case RCC_B_isinf: case RCC_B_isfinite: case RCC_B_signbit:
         /* look at the bits, in memory for types without an integer twin */
         s = RCC_slotaddr(S, RCC_newslot(S, 16, 16));
-        if (ty == RCC_LD && id != RCC_B_signbit) {
-            v = RCC_convert(S, v, &S->types[RCC_LDOUBLE], &S->types[RCC_DOUBLE]);
-            ty = RCC_F64;
+        if (ty == RCC_LD && id != RCC_B_signbit) { /* the exponent is all ones; a NaN has a fraction, too */
+            int x64 = S->arch == RCC_X64;
+            RCC_store(S, ty, s, 0, v, 0);
+            x = RCC_bin(S, RCC_AND, RCC_I32, RCC_load(S, RCC_U16, s, x64 ? 8 : 14, 0), RCC_iconst(S, RCC_I32, 0x7fff));
+            x = RCC_bin(S, id == RCC_B_isinf ? RCC_EQ : RCC_NE, RCC_I32, x, RCC_iconst(S, RCC_I32, 0x7fff));
+            if (id == RCC_B_isfinite) return x;
+            return RCC_bin(S, RCC_AND, RCC_I32, x, RCC_bin(S, RCC_FEQ, RCC_I32, v, v));
         }
         RCC_store(S, ty, s, 0, v, 0);
         if (id == RCC_B_signbit) {
@@ -9864,7 +9881,8 @@ static void RCC_tidy(RCC_State *S, RCC_Func *f) {
         for (b = f->entry; b; b = f->blk[b].next)
             for (v = f->blk[b].first; v; v = f->ins[v].next) if (f->ins[v].op != RCC_NOP) RCC_each(S, v, RCC_mapop);
     /* Code like *p++ computes the next p before the last use of the old one, so
-       that they need two registers. Move the addition down. */
+       that they need two registers. Move the addition down, but not between a
+       call and the jump for when it throws, whose target may need the sum. */
     for (b = f->entry; b; b = f->blk[b].next) {
         start = n + 1;
         for (v = f->blk[b].first; v; v = f->ins[v].next) {
@@ -9875,7 +9893,7 @@ static void RCC_tidy(RCC_State *S, RCC_Func *f) {
             RCC_Ins *i = &f->ins[v];
             next = i->next;
             k = i->op == RCC_ADD && f->ins[i->b].op == RCC_ICONST ? last[i->a] : 0;
-            if (!pos[v] || k <= pos[v] || k == n || (first[v] >= start && first[v] <= k) || !pos[at[k]]) { prev = v; continue; }
+            if (!pos[v] || k <= pos[v] || k == n || (first[v] >= start && first[v] <= k) || !pos[at[k]] || (k == n - 1 && f->ins[at[n]].op == RCC_INVOKE)) { prev = v; continue; }
             if (prev) f->ins[prev].next = next;
             else f->blk[b].first = next;
             i->next = f->ins[at[k]].next;
@@ -11928,7 +11946,7 @@ static void RCC_x64ins(RCC_State *S, int v, int next) {
         RCC_xrm(S, (i->imm == RCC_AT_CAS ? 0x0fb0 : i->imm == RCC_AT_ADD ? 0x0fc0 : 0x86) + !p, i->mt == RCC_I64, r, &m, 0, p);
         if (S->loc[v] != RCC_NOLOC) RCC_done(S, v, RCC_RAX);
         return;
-    case RCC_FENCE: if (!i->imm) { RCC_BYTE(0x0f); RCC_BYTE(0xae); RCC_BYTE(0xf0); } return;
+    case RCC_FENCE: if (!i->imm) { RCC_BYTE(0x0f); RCC_BYTE(0xae); RCC_BYTE(0xf0); } else if (i->imm == 2) { RCC_BYTE(0xf3); RCC_BYTE(0x90); } return;
     case RCC_RET: {
         RCC_Mv mv[4];
         int n = 0;
@@ -13563,12 +13581,18 @@ static void RCC_loadso(RCC_State *S, const char *path, char *d, size_t n) {
     l->size = n;
 }
 
-/* Looks a name up in a library's GNU hash table. Returns its dynamic symbol
-   entry, or NULL. */
+static uint32_t RCC_elfhash(const char *s) {
+    uint32_t h = 0, g;
+    for (; *s; s++) { h = (h << 4) + (uint8_t)*s; g = h & 0xf0000000; h ^= g >> 24; h &= ~g; }
+    return h;
+}
+
+/* Looks a name up in a library's hash table, GNU's or the older one, which is all
+   that our own libraries have. Returns its dynamic symbol entry, or NULL. */
 static const char *RCC_solookup(RCC_State *S, RCC_Lib *l, const char *name, int *ver) {
     RCC_Elf e;
     int gh, ds;
-    const char *t, *bucket, *chain, *syms, *str, *bloom;
+    const char *t, *bucket, *chain, *syms, *str, *bloom, *link = NULL;
     uint32_t h = 5381, nb, first, nbl, sh, i, x;
     const uint8_t *c;
     RCC_elfopen(S, &e, l->path, l->data, l->size);
@@ -13597,8 +13621,16 @@ static const char *RCC_solookup(RCC_State *S, RCC_Lib *l, const char *name, int 
         first = 1;
         i = 1;
         chain = NULL;
+        if ((gh = RCC_findshdr(&e, 5)) != 0) { /* SHT_HASH */
+            t = l->data + RCC_SHF(&e, gh, RCC_O_OFF, 8);
+            nb = (uint32_t)RCC_rd(t, 4);
+            if (!nb) return NULL;
+            link = t + 8 + nb * 4;
+            i = (uint32_t)RCC_rd(t + 8 + RCC_elfhash(name) % nb * 4, 4);
+        }
     }
-    for (;; i++) {
+    for (;; i = link ? (uint32_t)RCC_rd(link + i * 4, 4) : i + 1) {
+        if (link && !i) return NULL;
         if (!chain && i >= RCC_SHF(&e, ds, RCC_O_SIZE, 8) / 24) return NULL;
         x = chain ? (uint32_t)RCC_rd(chain + (i - first) * 4, 4) : h;
         if ((x | 1) == (h | 1) && !strcmp(str + RCC_rd(syms + i * 24, 4), name) && RCC_rd(syms + i * 24 + 6, 2)) {
@@ -13686,12 +13718,6 @@ static void RCC_loadscript(RCC_State *S, const char *path, const char *p) {
 /* ---- executables and shared libraries ---- */
 
 typedef struct { RCC_Buf dynsym, dynstr, hash, ver, need; int n, nneed; } RCC_DynTab;
-
-static uint32_t RCC_elfhash(const char *s) {
-    uint32_t h = 0, g;
-    for (; *s; s++) { h = (h << 4) + (uint8_t)*s; g = h & 0xf0000000; h ^= g >> 24; h &= ~g; }
-    return h;
-}
 
 /* Collects the version requirements for one library. */
 static void RCC_verneed(RCC_State *S, RCC_DynTab *t, int lib, int *next) {
@@ -13943,7 +13969,7 @@ static void RCC_elf_exe(RCC_State *S, const char *path) {
             int sy = 0;
             if ((d->kind == RCC_DR_IREL) != r) continue;
             nrela++;
-            if (d->kind == RCC_DR_SYM || d->kind == RCC_DR_GOT || d->kind == RCC_DR_COPY || (d->kind == RCC_DR_TPOFF && RCC_isdyn(y))) { sy = y->dyn; v = (uint64_t)d->add; }
+            if (d->kind == RCC_DR_SYM || d->kind == RCC_DR_GOT || d->kind == RCC_DR_COPY || (d->kind == RCC_DR_TPOFF && (RCC_isdyn(y) || RCC_canreplace(S, y)))) { sy = y->dyn; v = (uint64_t)d->add; }
             else if (d->kind == RCC_DR_TPOFF) v -= tlsaddr;
             RCC_wr(p, S->sec[d->sec].addr + d->off, 8);
             RCC_wr(p + 8, (S->arch == RCC_X64 ? x64 : arm)[d->kind] | (uint64_t)sy << 32, 8);
@@ -15383,7 +15409,7 @@ static void RCC_macho_exe(RCC_State *S, const char *path) {
     int i, j, r, n[2] = {0, 0}, cnt[3], ncmd = 0, entry = 0, nex = 0, ord = 0;
     uint64_t base = S->shared ? 0 : (uint64_t)1 << 32, page = 16384, addr, data, fend = 0, link, at, hash = 14695981039346656037u;
     size_t uuid, hsize;
-    const char *id = path, *p;
+    const char *id = path, *p, *rp;
     RCC_Export *v;
     S->pie = 1;
     for (p = path; *p; p++) if (*p == '/') id = p + 1;
@@ -15410,7 +15436,7 @@ static void RCC_macho_exe(RCC_State *S, const char *path) {
         if (i == S->ndll) i = RCC_addlib(S, "/usr/lib/libSystem.B.dylib");
         S->dlls[i].used = 1;
     }
-    hsize = 32 + 5 * 72 + 400 + (S->rpath ? strlen(S->rpath) + 24 : 0) + strlen(S->soname ? S->soname : path) + 40;
+    hsize = 32 + 5 * 72 + 400 + (S->rpath ? strlen(S->rpath) * 24 + 24 : 0) + strlen(S->soname ? S->soname : path) + 40;
     for (i = 0; i < S->ndll; i++) if (S->dlls[i].used) { S->dlls[i].used = ++ord; hsize += strlen(S->dlls[i].name) + 40; }
     for (i = 1; i < S->nsec; i++) hsize += 80;
     addr = base + hsize;
@@ -15474,7 +15500,7 @@ static void RCC_macho_exe(RCC_State *S, const char *path) {
         ncmd++;
     }
     for (i = 0; i < S->ndll; i++) if (S->dlls[i].used) RCC_strcmd(S, &c, 0xc, S->dlls[i].name, &ncmd);
-    if (S->rpath) RCC_strcmd(S, &c, 0x8000001c, S->rpath, &ncmd);
+    for (rp = S->rpath; rp && *rp; rp += strcspn(rp, ":"), rp += *rp == ':') if (*rp != ':') RCC_strcmd(S, &c, 0x8000001c, RCC_strn(S, rp, strcspn(rp, ":")), &ncmd);
     RCC_machcmd(S, &c, 0x1d, 16);
     RCC_putint(S, &c, at, 4);
     RCC_putint(S, &c, RCC_signsize(at, id), 4);
@@ -15821,6 +15847,15 @@ static int RCC_try(RCC_State *S, void (*fn)(RCC_State *, const char *, const cha
 
 static void RCC_dolib(RCC_State *S, const char *name, const char *unused) { (void)unused; RCC_loadlib(S, name); }
 
+/* One more directory where a program looks for shared libraries, or several with ':' between. */
+static void RCC_addrpath(RCC_State *S, const char *p, size_t n) {
+    size_t k = S->rpath ? strlen(S->rpath) + 1 : 0;
+    char *d = RCC_alloc(S, &S->perm, k + n + 1);
+    if (k) { memcpy(d, S->rpath, k - 1); d[k - 1] = ':'; }
+    memcpy(d + k, p, n);
+    S->rpath = d;
+}
+
 /* The linker options that make sense here: -Wl,name=value or -Wl,name,value. */
 static int RCC_linkopts(RCC_State *S, const char *o) {
     static const char *const names[] = {"-soname", "-rpath", "-dynamic-linker", "-e", "--entry", "-h", "-install_name"};
@@ -15833,7 +15868,7 @@ static int RCC_linkopts(RCC_State *S, const char *o) {
         if (i < 7 && o[n]) {
             v = o + n + 1;
             n = strcspn(v, ",");
-            *to[i] = RCC_strn(S, v, n);
+            if (i == 1) RCC_addrpath(S, v, n); else *to[i] = RCC_strn(S, v, n);
             o = v + n;
         } else {
             if (!strncmp(o, "-E", n) || !strncmp(o, "--export-dynamic", n)) S->rdynamic = 1;
@@ -16022,11 +16057,50 @@ static int RCC_writedeps(RCC_State *S, const char *path, const char *target, int
     return fclose(f);
 }
 
+/* Replaces the argument @FILE by the arguments in it, which spaces separate and quotes or \ keep together.
+   They live until the process ends. Returns the new list, or NULL if there is a file that cannot be read. */
+static char **RCC_atfiles(int *argc, char **argv) {
+    int i, n = 0, cap = *argc + 1;
+    char **v = malloc((size_t)cap * sizeof *v), **w, *s, *o;
+    for (i = 0; v && i < *argc; i++) {
+        FILE *f;
+        size_t len = 0, got, max = 0;
+        if (argv[i][0] != '@' || !i) { v[n++] = argv[i]; continue; }
+        if (!(f = fopen(argv[i] + 1, "rb"))) { fprintf(stderr, RCC_PROG ": cannot read '%s'\n", argv[i] + 1); free(v); return NULL; }
+        s = NULL;
+        do {
+            if (!(o = realloc(s, (max = max * 2 + 4096) + 1))) { free(s); free(v); fclose(f); return NULL; }
+            s = o;
+            len += got = fread(s + len, 1, max - len, f);
+        } while (got);
+        fclose(f);
+        s[len] = 0;
+        for (;;) {
+            int q = 0;
+            while (*s && strchr(" \t\r\n", *s)) s++;
+            if (!*s) break;
+            if (n + *argc - i >= cap) { if (!(w = realloc(v, (size_t)(cap *= 2) * sizeof *v))) { free(v); return NULL; } v = w; }
+            v[n++] = o = s;
+            for (; *s && (q || !strchr(" \t\r\n", *s)); s++) {
+                if (*s == q) q = 0;
+                else if (!q && (*s == '"' || *s == '\'')) q = *s;
+                else { if (*s == '\\' && s[1] && q != '\'') s++; *o++ = *s; }
+            }
+            if (*s) s++;
+            *o = 0;
+        }
+    }
+    if (v) v[*argc = n] = NULL;
+    return v;
+}
+
 int RCC_main(int argc, char **argv) {
     static const char *const joined[] = {"-I", "-D", "-U", "-L", "-l", "-framework", "-install_name"}; /* the value may be a separate argument */
     const char *out = NULL, *dep = NULL, *target = NULL;
     RCC_State *S = NULL;
-    int i, r = 0, mode = 0, md = 0, nsrc = 0, last = argc, pass;
+    int i, r = 0, mode = 0, md = 0, nsrc = 0, last, pass;
+    for (i = 1; i < argc && strcmp(argv[i], "-run"); i++) if (argv[i][0] == '@') { if (!(argv = RCC_atfiles(&argc, argv))) return 1; break; }
+    last = argc;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];

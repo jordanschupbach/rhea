@@ -165,7 +165,7 @@ static char *ob_write(CC *C, HObj *o, size_t *size) {
             for (j = 0; j < (pass ? w->nrel : 1); j++) {
                 Global *g = &C->glob[pass ? w->rel[j].global : o->rel[i].glob];
                 ERela r;
-                int pc = pass ? w->rel[j].pc : 0, own = g->def && (h_local(C, g) || pc == 3) && !(g->fn && g->fn->istls), type = pass ? pc ? R_PC32 : R_64 : o->rel[i].type;
+                int pc = pass ? w->rel[j].pc : 0, own = g->def && (h_local(C, g) || pc >= 3) && !(g->fn && g->fn->istls), type = pass ? pc == 4 ? R_32 : !pc || pc == 5 ? R_64 : R_PC32 : o->rel[i].type;
                 r.offset = (uint64_t)(pass ? w->at + w->rel[j].off : o->rel[i].off);
                 r.add = pass ? w->rel[j].add : o->rel[i].add;
                 if (pc == 2) { int32_t d = (int32_t)(w->at + w->rel[j].off - g->at); memcpy(s[w->out].p + w->at + w->rel[j].off, &d, 4); continue; }
@@ -195,7 +195,7 @@ static char *ob_write(CC *C, HObj *o, size_t *size) {
             int rel = (i - OS_COUNT) % 2;
             sh[i].type = rel ? SHT_RELA_ : SHT_PROGBITS_;
             if (!rel) for (j = 0; j < 2; j++) if (!strcmp(names[(i - OS_COUNT) / 2], arrays[j].name)) sh[i].type = (uint32_t)arrays[j].type;
-            sh[i].flags = rel ? 0 : !strcmp(names[(i - OS_COUNT) / 2], ".eh_frame") || !strcmp(names[(i - OS_COUNT) / 2], ".gcc_except_table") ? SHF_A : SHF_A | SHF_W; sh[i].link = rel ? OS_SYM : 0; sh[i].info = (uint32_t)(rel ? i - 1 : 0);
+            sh[i].flags = rel || !strncmp(names[(i - OS_COUNT) / 2], ".debug_", 7) ? 0 : !strcmp(names[(i - OS_COUNT) / 2], ".eh_frame") || !strcmp(names[(i - OS_COUNT) / 2], ".gcc_except_table") ? SHF_A : SHF_A | SHF_W; sh[i].link = rel ? OS_SYM : 0; sh[i].info = (uint32_t)(rel ? i - 1 : 0);
             sh[i].align = (uint64_t)align[i]; sh[i].entsize = rel ? 24 : 0; sh[i].offset = out.n; sh[i].size = s[i].n;
             if (s[i].n) buf_put(&out, s[i].p, s[i].n);
             free(s[i].p);
@@ -232,6 +232,7 @@ char *rh_compile_host(const rh_HostOptions *h, size_t *n, char **deps, char **lo
     C = cc_new(&o);
     C->nowarn = h->nowarn;
     C->werror = h->werror;
+    if (h->debug) { C->debug = h->debug; C->dwarf = cc_alloc(C, sizeof *C->dwarf); }
     if (!setjmp(C->err)) {
         static const char *const special[] = {"__LINE__", "__FILE__", "__COUNTER__", "_Pragma"};
         int i;
@@ -302,12 +303,14 @@ char *rh_compile_host(const rh_HostOptions *h, size_t *n, char **deps, char **lo
                 free(q->ins); free(q->reg); free(q->slot); free(q->call);
                 q->ins = NULL; q->reg = NULL; q->slot = NULL; q->call = NULL;
             }
+            if (C->debug) dw_write(C, h->file, h->dir, (int64_t)obj.text.n);
             res = ob_write(C, &obj, n);
         }
     }
     for (f = C->files; f; f = f->next) if (f->name[0] != '<' && f->fromdisk) { buf_put(&list, f->name, strlen(f->name)); buf_put(&list, "\n", 1); }
     if (deps) { buf_put(&list, "", 1); *deps = list.p; } else free(list.p);
     if (log) *log = cc_takelog(C);
+    dw_free(C);
     free(obj.text.p); free(obj.rel);
     cc_delete(C);
     return res;

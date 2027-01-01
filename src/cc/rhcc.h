@@ -27,7 +27,8 @@ typedef struct {
     int barrier;             /* work-items have to wait for each other */
     int reqd[3], hint[3];    /* work-group size attributes, 0 if absent */
     int uses_printf;
-    int subgroups;           /* uses sub-groups: at most RH_SUBGROUP work-items in a group, which is one sub-group */
+    int subgroups;           /* uses sub-groups that are whole work-groups: at most RH_SUBGROUP work-items in a group */
+    int waves;               /* uses the sub-groups of the device */
     int wave;                /* how many work-items run in step, or 0; set by the device */
     int fn;                  /* index of the IR function */
 } rh_Kernel;
@@ -63,6 +64,7 @@ typedef struct {
     int weak_div;            /* the division and square root of the target are not accurate for all numbers */
     int flush32;             /* the target takes float numbers below 0x1p-126 for 0 */
     int no_double;           /* the target has no double: programs cannot use it, and our own functions do without */
+    int waves;               /* the target has sub-groups: work-items that run in step */
     int check_only;          /* the source may use functions of others: only parse it, the module has no kernels */
     int noopt;               /* host programs: leave out opt.c */
     const char *options;     /* as given to clBuildProgram */
@@ -102,7 +104,7 @@ RH_API size_t rh_globals(rh_Module *m, void *out, uint64_t base);
 
 /* A C source file for this computer, x86-64 Linux: an ELF object file, malloced, or NULL. *deps receives the names of
    the files that were read, each ended by a newline; it may be NULL. */
-typedef struct { const char *file, *text, *defs; const char *const *dirs; int ndirs, nowarn, werror, preprocess, noopt, cxx; } rh_HostOptions; /* cxx: the file is C++ */
+typedef struct { const char *file, *text, *defs; const char *const *dirs; int ndirs, nowarn, werror, preprocess, noopt, cxx, debug; const char *dir; } rh_HostOptions; /* cxx: the file is C++; debug: 1 lines and functions, 2 variables too, which needs noopt; dir: the current directory, for debuggers */
 RH_API char *rh_compile_host(const rh_HostOptions *o, size_t *n, char **deps, char **log);
 
 

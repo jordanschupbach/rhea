@@ -9,6 +9,7 @@
    Registers: rbp the frame; rax rcx rdx, zmm0-5 and k2-k6 passing; k1 the active lanes of
    the block, k7 = k1 >> 8 for the upper half of vectors of 64 bit numbers. */
 #include "x64_plan.c"
+#include "x64_tidy.c"
 
 enum { RAX, RCX, RDX, RBX, RSP, RBP };
 enum { CC_B = 2, CC_AE, CC_E, CC_NE, CC_BE, CC_A, CC_L = 12, CC_GE, CC_LE, CC_G };
@@ -533,6 +534,90 @@ static void x_ustore(X64 *X, int i, int base, int64_t disp) { /* all to one plac
     (void)sz;
 }
 
+/* ---- blocks: elements next to each other, at a fixed distance for each lane ----
+   Rows are elements, each with its lanes, as registers hold them; columns are lanes, each with
+   its elements, as they lie in memory. First 4 rows (of 8 byte elements: 2) are turned inside of
+   each 16 bytes. Then these 16 bytes go to memory one by one, or are turned in the same way. */
+
+static void v_unpack(X64 *X, int wide, int hi, int d, int a, int b) { ev(X, 1, wide ? P66 : P0, wide, 0x14 + hi, d, a, m_z(b), 0, 0, 2, 0, -1); } /* a0 b0 a1 b1, or the rest */
+static void v_chunk(X64 *X, int load, int c, int z, int base, int64_t disp) { /* 16 bytes of a register from or to memory; loads begin with number 0 */
+    if (!c) vex(X, 1, P0, 0, 0, load ? 0x10 : 0x11, z, 0, m_at(base, disp), -1);
+    else if (X->avx2) vex(X, 3, P66, 0, 1, load ? 0x38 : 0x39, z, load ? z : 0, m_at(base, disp), c);
+    else ev(X, 3, P66, 0, load ? 0x38 : 0x39, z, load ? z : 0, m_at(base, disp), 0, 0, 2, 0, c);
+}
+static void v_turn(X64 *X, int wide, const int *z, int *o) { /* does not change z, unless they are zmm0 to zmm3 in this order; the result is in zmm2 to zmm5 */
+    if (wide) { v_unpack(X, 1, 0, 4, z[0], z[1]); v_unpack(X, 1, 1, 5, z[0], z[1]); o[0] = 4; o[1] = 5; return; }
+    v_unpack(X, 0, 0, 4, z[0], z[1]); v_unpack(X, 0, 1, 5, z[0], z[1]);
+    v_unpack(X, 0, 0, 0, z[2], z[3]); v_unpack(X, 0, 1, 1, z[2], z[3]);
+    v_unpack(X, 1, 0, 2, 4, 0); v_unpack(X, 1, 1, 3, 4, 0); v_unpack(X, 1, 0, 4, 5, 1); v_unpack(X, 1, 1, 5, 5, 1);
+    o[0] = 2; o[1] = 3; o[2] = 4; o[3] = 5;
+}
+/* Whole registers of 16 byte pieces: piece c of number j becomes piece j of number c. */
+static void v_across(X64 *X, int from, int64_t fdisp, int64_t fstep, int to, int64_t tdisp, int64_t tstep) {
+    int j;
+#define SHUF(d, a, m, i) ev(X, 3, P66, 0, 0x43, d, a, m, 0, 0, 2, 0, i)
+#define FROM(j) m_at(from, fdisp + (j) * fstep)
+    v_load(X, 0, from, fdisp);
+    if (X->avx2) {
+        for (j = 0; j < 2; j++) vex(X, 3, P66, 0, 1, 0x46, 1 + j, 0, FROM(1), j ? 0x31 : 0x20); /* all is read before anything is written */
+        for (j = 0; j < 2; j++) v_save(X, 1 + j, to, tdisp + j * tstep);
+        return;
+    }
+    v_load(X, 1, from, fdisp + 2 * fstep);
+    SHUF(2, 0, FROM(1), 0x44); SHUF(3, 0, FROM(1), 0xee);
+    SHUF(4, 1, FROM(3), 0x44); SHUF(5, 1, FROM(3), 0xee);
+    for (j = 0; j < 4; j++) { SHUF(0, 2 + j / 2, m_z(4 + j / 2), j & 1 ? 0xdd : 0x88); v_save(X, 0, to, tdisp + j * tstep); }
+#undef SHUF
+#undef FROM
+}
+
+static int x_block(X64 *X, int i, int base, int64_t k) { /* does access i together with those that follow, if they are a block; 0: they are not */
+    Ins *p = &X->ins[i];
+    int sz = ir_size(p->mt), wide = sz == 8, load = p->op == I_LOAD, a = X->maddr[i], e = 16 / sz, full = X->vb / sz, pieces = X->vb / 16, list[XBLOCK], n = 0, j, q, h, g, r, s, c;
+    if (!X->tmp || sz < 4 || !X->full || X->b[X->cur].div || k > 1 << 24 || k < -(1 << 24)) return 0;
+    for (j = i; j < X->b[X->cur].to && n < XBLOCK; j++) {
+        Ins *t = &X->ins[j];
+        if (j != i && (X->taken[j] || x_skip(X, j) || (X->d[j] && x_web(X, X->d[j])->konst))) continue;
+        if (t->op != p->op || t->mt != p->mt || t->vol || X->maddr[j] != a) break;
+        for (q = 0; q < n && t->u.i != X->ins[list[q]].u.i; q++) {}
+        if (q < n) break; /* the same place again */
+        for (q = n++; q > 0 && X->ins[list[q - 1]].u.i > t->u.i; q--) list[q] = list[q - 1];
+        list[q] = j;
+    }
+#define AT(q) X->ins[list[q]].u.i
+    for (q = 0; list[q] != i; q++) {}
+    for (g = q; g > 0 && AT(g - 1) == AT(g) - sz; g--) {}
+    for (j = q + 1; j < n && AT(j) == AT(j - 1) + sz; j++) {}
+    n = (j - g) - (j - g) % e;
+    if (q - g >= n) return 0; /* what is left over is read or written without the others */
+    for (j = 0; j < n; j++) list[j] = list[g + j];
+    for (h = 0; h < (wide ? 2 : 1); h++) {
+        int64_t disp = AT(0) + h * (X->vb / 8) * k; /* 8 byte elements: half of the lanes at a time */
+#define TMP(r) (X->tmp + X->vb * (r))
+        for (g = 0; g < n; g += r) {
+            int whole = n - g >= full, z[4], o[4];
+            if (load && whole) for (s = 0; s < e; s++) v_across(X, base, disp + g * sz + s * k, e * k, RBP, TMP(g + s), X->vb * e);
+            for (r = 0; r < (whole ? full : e); r += e) {
+                for (s = 0; s < e; s++) {
+                    if (!load) { z[s] = v_src(X, X->u[3 * list[g + r + s] + 1], h, s); continue; }
+                    z[s] = s;
+                    if (whole) v_load(X, s, RBP, TMP(g + r + s)); else for (c = 0; c < pieces; c++) v_chunk(X, 1, c, s, base, disp + g * sz + (c * e + s) * k);
+                }
+                v_turn(X, wide, z, o);
+                for (s = 0; s < e; s++) {
+                    if (load || whole) v_save(X, o[s], RBP, TMP(g + r + s)); else for (c = 0; c < pieces; c++) v_chunk(X, 0, c, o[s], base, disp + g * sz + (c * e + s) * k);
+                }
+            }
+            if (!load && whole) for (s = 0; s < e; s++) v_across(X, RBP, TMP(g + s), X->vb * e, base, disp + g * sz + s * k, e * k);
+        }
+        if (load) for (j = 0; j < n; j++) if (X->v[X->d[list[j]]].live) { XWeb *w = x_web(X, X->d[list[j]]); int t = v_dst(X, w, h, 0); v_load(X, t, RBP, TMP(j)); v_put(X, w, h, t); }
+    }
+#undef TMP
+#undef AT
+    for (j = 0; j < n; j++) X->taken[list[j]] = 1;
+    return 1;
+}
+
 static void x_memory(X64 *X, int i) {
     Ins *p = &X->ins[i];
     int a = X->maddr[i], sz = ir_size(p->mt), slot = X->v[a].slot, load = p->op == I_LOAD, h, step, slow, done, z[2], j = x_pair(X, i);
@@ -543,15 +628,13 @@ static void x_memory(X64 *X, int i) {
         if (X->v[a].sconst) { x_near(X, i, RBP, at + (X->v[a].soff + disp) * XL, 1); return; }
         if (w->sh == SH_U) {
             g_get(X, a, RAX);
-            g_rr(X, 1, 0x29, RBP, RAX); g_ri(X, 1, 5, RAX, at); g_shi(X, 1, 4, RAX, X->avx2 ? 3 : 4); g_rr(X, 1, 0x01, RBP, RAX);
-            x_near(X, i, RAX, at + disp * XL, 1);
+            g_shi(X, 1, 4, RAX, X->avx2 ? 3 : 4); /* see I_SLOT */
+            x_near(X, i, RAX, disp * XL, 1);
             return;
         }
-        g_enc(X, 1, 0x8d, RCX, RBP); x_modmem(X, RCX, RBP, at); /* lea */
-        v_fromg(X, 1, 2, RCX);
         for (h = 0; h < 2; h++) {
             int s = v_src(X, a, h, h);
-            v_op(X, 1, P66, 1, 0xfb, h, s, 2); v_shi(X, 1, 6, h, h, X->avx2 ? 3 : 4); v_op(X, 1, P66, 1, 0xd4, h, h, 2);
+            v_shi(X, 1, 6, h, s, X->avx2 ? 3 : 4);
             ev(X, 1, P66, 1, 0xd4, h, h, m_iota(X, 1, h, sz), 0, 0, 2, 0, -1);
         }
         x_far(X, i, 0, 1, disp * XL);
@@ -565,6 +648,7 @@ static void x_memory(X64 *X, int i) {
         if (j >= 0) { x_nearpair(X, i, j, r, disp); X->paired = j; } else x_near(X, i, r, disp, step);
         return;
     }
+    if (w->sh == SH_S && x_block(X, i, g_src(X, a, RAX), k)) return;
     if (sz != 4) j = -1;
     if (j >= 0) X->paired = j;
     for (h = 0; h < 2; h++) z[h] = v_src(X, a, h, h);
@@ -898,6 +982,15 @@ static void x_atomic(X64 *X, int i) {
     x_gathered(X, i);
 }
 
+static void v_f2h(X64 *X, int z, int a) { /* vcvtps2ph, vpmovzxwd */
+    if (X->avx2) { vex(X, 3, P66, 0, 1, 0x1d, a, 0, m_z(2), 0); vex(X, 2, P66, 0, 1, 0x33, z, 0, m_z(2), -1); return; }
+    ev(X, 3, P66, 0, 0x1d, a, 0, m_z(2), 0, 0, 2, 0, 0); ev(X, 2, P66, 0, 0x33, z, 0, m_z(2), 0, 0, 2, 0, -1);
+}
+static void v_h2f(X64 *X, int z, int a) { /* vpmovdw, vcvtph2ps; the numbers are below 65536 */
+    if (X->avx2) { vex(X, 2, P66, 0, 1, 0x2b, 2, a, m_z(a), -1); vex(X, 3, P66, 1, 1, 0x00, 2, 0, m_z(2), 0xd8); vex(X, 2, P66, 0, 1, 0x13, z, 0, m_z(2), -1); return; }
+    ev(X, 2, PF3, 0, 0x33, a, 0, m_z(2), 0, 0, 2, 0, -1); ev(X, 2, P66, 0, 0x13, z, 0, m_z(2), 0, 0, 2, 0, -1);
+}
+
 static void v_calc(X64 *X, int i) {
     Ins *p = &X->ins[i];
     int op = p->op, t = op <= O_NOT ? p->mt : p->ty, *u = &X->u[3 * i], wide = x_wide(t), f = t >= F32, h, two;
@@ -926,6 +1019,8 @@ static void v_calc(X64 *X, int i) {
         v_join(X, z, 2, 3); v_put(X, d, 0, z);
         return;
     }
+    if (op == I_F2H) { int z = v_dst(X, d, 0, 3); v_f2h(X, z, v_src(X, u[0], 0, 0)); v_put(X, d, 0, z); return; }
+    if (op == I_H2F) { int z = v_dst(X, d, 0, 3); v_h2f(X, z, v_src(X, u[0], 0, 0)); v_put(X, d, 0, z); return; }
     if (op == I_SEL) v_truth(X, u[0]);
     if (op == I_BITS) wide = x_wide(d->cls);
     for (h = 0; h < x_halves(d); h++) {
@@ -1016,7 +1111,9 @@ static void x_ins(X64 *X, int i) {
         for (h = 0; h < x_halves(w); h++) { int z = v_dst(X, w, h, 0); v_const(X, x_wide(p->ty), z, bits); v_put(X, w, h, z); }
         return;
     }
-    case I_SLOT: r = g_dst(X, d, RAX); g_enc(X, 1, 0x8d, r, RBP); x_modmem(X, r, RBP, X->slotat[p->u.i + 1]); g_put(X, d, r); return;
+    case I_SLOT: r = g_dst(X, d, RAX); g_enc(X, 1, 0x8d, r, RBP); x_modmem(X, r, RBP, X->slotat[p->u.i + 1]);
+        if (!X->badslot[p->u.i + 1]) g_shi(X, 1, 5, r, X->avx2 ? 3 : 4); /* the lanes lie side by side: times XL it is the true address, also after more was added */
+        g_put(X, d, r); return;
     case I_LOCAL: g_rm(X, 1, 0x8b, RAX, RBP, FR_W); g_rm(X, 1, 0x8b, RAX, RAX, 136); g_ri(X, 1, 0, RAX, p->u.i); g_put(X, d, RAX); return;
     case I_GLOBAL: g_imm(X, 1, RAX, (int64_t)(X->globals + (uint64_t)X->C->glob[p->u.i].at)); g_put(X, d, RAX); return;
     case I_ARG: g_rm(X, 1, 0x8b, RCX, RBP, FR_ARGS); x_uload(X, i, p->mt, RCX, p->u.i); return;
@@ -1065,7 +1162,7 @@ static void x_wait(X64 *X, int b, int k) { /* the lanes in k have to go to block
 static void x_end(X64 *X, int b) { /* of a block */
     XBlk *B = &X->b[b];
     int i = B->to - 1, op = B->to > B->from ? X->ins[i].op : 0, F = b + 1, T, c;
-    if (op == I_RET) { if (B->div) x_bail(X, "several ends"); g_imm(X, 0, RAX, 0); x_jmp(X, X->resume[0]); return; }
+    if (op == I_RET) { if (B->div) x_lost(X, "several ends"); g_imm(X, 0, RAX, 0); x_jmp(X, X->resume[0]); return; }
     if (op != I_BR && op != I_BRZ) {
         T = op == I_JMP ? B->succ[0] : F;
         if (!B->div || T <= b) { if (T != F || X->b[F].entry) x_jmp(X, X->b[T].lbody); return; }
@@ -1121,6 +1218,7 @@ static void x_code(X64 *X) {
     int i, b, start, nbar = 0;
     X->code.n = 0;
     for (i = 0; i < X->n; i++) nbar += X->ins[i].op == I_BARRIER;
+    X->taken = x_alloc(X, (size_t)X->n + 1);
     X->resume = x_alloc(X, (size_t)(nbar + 2) * sizeof(int));
     for (i = 0; i <= nbar; i++) X->resume[i] = x_label(X); /* 0: the way out */
     for (b = 0; b < X->nb; b++) { X->b[b].lentry = x_label(X); X->b[b].lbody = x_label(X); }
@@ -1154,7 +1252,7 @@ static void x_code(X64 *X) {
         X->hi = 0;
         X->fused = 0;
         X->paired = -1;
-        for (i = B->from; i < B->to - (last == I_JMP || last == I_BR || last == I_BRZ || last == I_RET); i++) if (!x_skip(X, i) && i != X->paired) x_ins(X, i);
+        for (i = B->from; i < B->to - (last == I_JMP || last == I_BR || last == I_BRZ || last == I_RET); i++) if (!x_skip(X, i) && i != X->paired && !X->taken[i]) x_ins(X, i);
         x_end(X, b);
     }
     for (i = 1; i <= nbar; i++) if (X->lab[X->resume[i]] < 0) x_here(X, X->resume[i]); /* in code that is never reached */
@@ -1168,23 +1266,30 @@ static void x_code(X64 *X) {
     if (X->pool.n) buf_put(&X->code, X->pool.p, X->pool.n);
 }
 
-int rh_emit_x64(rh_Module *m, int kernel, int lanes, int full, int avx2, uint64_t globals, rh_X64 *out) {
+static int x_emit(rh_Module *m, int kernel, int lanes, int full, int avx2, uint64_t globals, int tidy, rh_X64 *out) { /* 1: with tidy it may work */
     X64 *X = calloc(1, sizeof *X);
     XMem *p, *q;
-    int bad;
+    int bad, again;
     memset(out, 0, sizeof *out);
     if (!X) { out->why = "no memory"; return -1; }
     X->C = m->priv; X->k = &m->kernel[kernel]; X->f = X->C->fnv[X->k->fn];
     X->ins = X->f->ins; X->n = X->f->nins; X->globals = globals; X->one = lanes == 1; X->full = full;
     X->avx2 = avx2; X->lanes = avx2 ? 8 : 16; X->vb = 4 * X->lanes;
     if ((bad = setjmp(X->err)) == 0) {
+        if (tidy) x_tidy(X);
         x_blocks(X); x_graph(X); x_ssa(X); x_slots(X);
         { int i, j; for (i = 0; i < X->n; i++) if (x_effect(&X->ins[i])) { if (X->u[3 * i] || X->u[3 * i + 1]) for (j = 0; j < 3; j++) x_live(X, X->u[3 * i + j]); } }
         x_shapes(X); x_webs(X); x_registers(X); x_frame(X); x_code(X);
         out->code = X->code.p; out->n = X->code.n; out->frame = (size_t)X->frame; out->barriers = X->nbar;
     } else { out->why = X->why; free(X->code.p); }
+    again = X->irregular;
     free(X->pool.p);
     for (p = X->mem; p; p = q) { q = p->next; free(p); }
     free(X);
-    return bad ? -1 : 0;
+    return !bad ? 0 : again && !tidy ? 1 : -1;
+}
+int rh_emit_x64(rh_Module *m, int kernel, int lanes, int full, int avx2, uint64_t globals, rh_X64 *out) {
+    int r = x_emit(m, kernel, lanes, full, avx2, globals, 0, out);
+    if (r > 0) r = x_emit(m, kernel, lanes, full, avx2, globals, 1, out);
+    return r;
 }

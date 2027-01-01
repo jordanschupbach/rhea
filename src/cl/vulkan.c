@@ -52,11 +52,12 @@ typedef struct {
         VkPhysicalDeviceFeatures2 on; VkPhysicalDeviceVulkan11Features o11; VkPhysicalDeviceVulkan12Features o12; VkPhysicalDeviceVulkan13Features o13;
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR ow; VkPhysicalDeviceShaderFmaFeaturesKHR of; VkPhysicalDeviceShaderFloatControls2Features oc;
     } make;
+    uint32_t wave; /* the size of sub-groups, if programs can use them */
 } Vk;
 #define VK(d) ((Vk *)(d)->priv)
 
 typedef struct Pipe { struct Pipe *next; uint32_t local[3], localmem; VkPipeline pipe; } Pipe; /* one for each work-group size used */
-typedef struct { rh_Spirv spv; Pipe *pipes; } VkKern;
+typedef struct { rh_Spirv spv; Pipe *pipes; int waves; } VkKern;
 typedef struct { NativeProgram base; VkKern *k; int n; Block consts; pthread_mutex_t lock; } VkProgram;
 
 static int vk_error(const char *what, VkResult r) {
@@ -364,6 +365,7 @@ static int vk_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *log
     p->k = calloc((size_t)m->nkernel + 1, sizeof *p->k);
     if (!p->k) e = CL_OUT_OF_HOST_MEMORY;
     for (i = 0; i < m->nkernel && !e; i++) {
+        p->k[i].waves = m->kernel[i].waves;
         if (rh_emit_spirv(m, i, &g->t, &p->k[i].spv)) e = CL_OUT_OF_HOST_MEMORY;
         p->n = i + 1;
         if (!e && dump) vk_dump(dump, m->kernel[i].name, &p->k[i].spv);
@@ -383,6 +385,7 @@ static size_t vk_maxgroup(cl_device_id d, NativeProgram *n, int k) { (void)n; (v
 static int vk_pipeline(Vk *g, VkProgram *p, int k, const size_t *local, size_t localmem, VkPipeline *out) {
     VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
     VkShaderModule mod;
     VkKern *K = &p->k[k];
     Pipe *q;
@@ -403,6 +406,7 @@ static int vk_pipeline(Vk *g, VkProgram *p, int k, const size_t *local, size_t l
         ci.stage.module = mod;
         ci.stage.pName = "main";
         ci.layout = g->layout;
+        if (g->wave && K->waves) { size.requiredSubgroupSize = g->wave; ci.stage.pNext = &size; } /* otherwise the driver may choose another size */
         r = g->f.vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &ci, NULL, &q->pipe);
         g->f.vkDestroyShaderModule(g->dev, mod, NULL);
     }
@@ -508,7 +512,7 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     VkPhysicalDeviceLimits *lim = &pr.properties.limits;
     const char *names[3] = {NULL}, *why = NULL;
     uint32_t n = 0, i, next = 0, best = ~0u;
-    int hasfma = 0, hasstrict = 0, haslayout = 0, hasnv = 0, hasamd = 0;
+    int hasfma = 0, hasstrict = 0, haslayout = 0, hasnv = 0, hasamd = 0, waves;
     cl_device_id d;
     Vk *g;
 
@@ -554,6 +558,9 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     n = 16;
     f->vkGetPhysicalDeviceQueueFamilyProperties(phys, &n, fam);
     for (i = 0; i < n; i++) if (fam[i].queueFlags & VK_QUEUE_COMPUTE_BIT && (best == ~0u || !(fam[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))) best = i; /* rather not the one that draws the screen */
+    waves = h12.shaderSubgroupExtendedTypes && h13.subgroupSizeControl && p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT && p11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT
+        && !(~p11.subgroupSupportedOperations & (VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT));
+    if (waves) o12.shaderSubgroupExtendedTypes = o13.subgroupSizeControl = VK_TRUE;
     d = calloc(1, sizeof *d);
     g = calloc(1, sizeof *g);
     if (!d || !g || best == ~0u) { free(d); free(g); return NULL; }
@@ -606,6 +613,8 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     d->units = hasnv ? nv.shaderSMCount : hasamd ? amd.shaderEngineCount * amd.shaderArraysPerEngineCount * amd.computeUnitsPerShaderArray : 1;
     if (!d->units) d->units = 1;
     d->wave = p11.subgroupSize;
+    d->subgroups = waves;
+    if (waves) g->wave = p11.subgroupSize;
     d->maxgroup = lim->maxComputeWorkGroupInvocations < RH_GROUP_GPU ? lim->maxComputeWorkGroupInvocations : RH_GROUP_GPU;
     for (i = 0; i < 3; i++) { d->maxitem[i] = lim->maxComputeWorkGroupSize[i]; g->count[i] = lim->maxComputeWorkGroupCount[i]; }
     for (i = 0; i < g->mem.memoryHeapCount; i++) if (g->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT && g->mem.memoryHeaps[i].size > d->memsize) d->memsize = g->mem.memoryHeaps[i].size;

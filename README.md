@@ -18,7 +18,7 @@ Install with `cmake --install build/rcc --prefix DIR`, and link programs with
 
 `rhea main.c -lOpenCL -o main` compiles and links C programs for x86-64 Linux with the
 usual options of `cc`. It has its own code generator, assembler and linker, but uses the
-system's C library and headers. Missing: `-g`, `-S`, `-static`, nested functions, `asm goto`.
+system's C library and headers. `-g` tells debuggers about lines and functions, and without `-O` about variables too. Missing: `-S`, `-static`, nested functions, `asm goto`; the linker leaves out compressed debug information of other compilers.
 `just fuzz` compares it with gcc on random programs.
 
 `rhea++ main.cpp -o main` does the same for C++17, with the system's C++ library (libstdc++).
@@ -33,11 +33,12 @@ a SPIR-V module as OpenCL C.
 ## What is supported
 
 - OpenCL 3.0, with OpenCL C 1.2 and 3.0. Of the optional parts: images (also written and read
-  by the same kernel), C11 atomics, work-group functions, sub-groups (one per work-group),
+  by the same kernel), C11 atomics, work-group functions, sub-groups (those of the GPU;
+  on the CPU a sub-group is the work-group), arithmetic with `half` (`cl_khr_fp16`),
   global variables in programs, coarse-grained shared virtual memory (not on AMD GPUs),
   sub-devices of the CPU, and programs in SPIR-V 1.0 to 1.4.
 - Not supported, and reported so: pipes, the generic address space, queues on the device,
-  work-groups of unequal sizes, arithmetic with `half`, fine-grained shared virtual memory.
+  work-groups of unequal sizes, fine-grained shared virtual memory.
 - GPUs without `double` work, without `cl_khr_fp64`.
 
 ## How it works

@@ -64,6 +64,7 @@ static Node *num_parse(CC *C, Tok *t) {
         long double d = strtod(s, &e);
         int k = !C->inprelude && (C->fp32const || (!C->host && C->o->no_double)) ? FLOAT : DOUBLE;
         if (*e == 'f' || *e == 'F') { k = FLOAT; d = strtof(s, &e); e++; }
+        else if (!C->host && (*e == 'h' || *e == 'H')) { k = HALF; e++; }
         else if (k == FLOAT) d = strtof(s, &e);
         else if (C->host && (*e == 'l' || *e == 'L')) { k = LDBL; d = strtold(s, &e); e++; }
         if (*e) cc_error(C, t, "'%s' is not a number", s);
@@ -1035,7 +1036,8 @@ static void gl_store(CC *C, int g, int64_t off, Val *v) {
         G->rel[G->nrel].off = off;
         G->rel[G->nrel].global = v->global - 1;
         G->rel[G->nrel++].add = v->i;
-    } else if (v->kind == FLOAT) { float f = (float)v->f; memcpy(p, &f, 4); }
+    } else if (v->kind == HALF) { uint16_t h = (uint16_t)half_bits((double)v->f); memcpy(p, &h, 2); }
+    else if (v->kind == FLOAT) { float f = (float)v->f; memcpy(p, &f, 4); }
     else if (v->kind == DOUBLE) { double d = (double)v->f; memcpy(p, &d, 8); }
     else if (v->kind == LDBL) memcpy(p, &v->f, 10);
     else if (v->kind == INT128 || v->kind == UINT128) { memcpy(p, &v->i, 8); memcpy(p + 8, &v->hi, 8); }
@@ -1598,12 +1600,14 @@ static Node *ps_block(CC *C) {
     Sym *vla = C->vlasp;
     C->scope = mark;
     b->vla = vla;
+    b->sub = 1; /* a block of the source */
     expect(C, '{');
     while (C->t->k != '}') {
         if (C->t->k == T_EOF) cc_error(C, b->tok, "'{' without '}'");
         *end = ps_stmt(C);
         while (*end) end = &(*end)->next;
     }
+    C->brace = C->t;
     next(C);
     sc_leave(C, mark);
     C->scope = scope;
@@ -1633,7 +1637,7 @@ static void pd_function(CC *C, Tok *name, Type *ty, Sym *params, int st, Attr *a
         for (p = params; p; p = p->next) {
             Type *t = p->ty;
             if (t->kind == PTR && (t->base->as == RH_PRIVATE || (t->base->kind == PTR && C->std < 200))) cc_error(C, p->tok ? p->tok : name, "a kernel cannot take '%s'", ty_str(C, t));
-            if (t->kind == BOOL || t->kind == HALF) cc_error(C, p->tok ? p->tok : name, "a kernel cannot take '%s'", ty_str(C, t));
+            if (t->kind == BOOL) cc_error(C, p->tok ? p->tok : name, "a kernel cannot take '%s'", ty_str(C, t));
         }
     }
     if (C->t->k != '{') return;
@@ -1651,6 +1655,7 @@ static void pd_function(CC *C, Tok *name, Type *ty, Sym *params, int st, Attr *a
         sc_bind(C, 0, p->name, p);
     }
     s->body = ps_block(C);
+    s->brace = C->brace;
     sc_leave(C, mark);
     for (l = s->labels; l; l = l->next) if (!l->val) cc_error(C, l->tok, "there is no label '%s'", l->name->s);
     C->fn = NULL;

@@ -411,6 +411,8 @@ typedef struct {
     IList consts;               /* constants and addresses, which go to the beginning */
     int cbucket[256], *cnext; int cconsts;
     int recent[16], nrecent;    /* loads and stores in e whose values may outlive a store */
+    int *made;                  /* the expression that made a register, or -1 */
+    IList more; int *moreat, cmoreat; /* new instructions, and before which one they go */
 } VX;
 
 static int ov_name(VX *V, int r) { return r >= V->X->f->npin ? -2 - r : V->var[r] ? V->cur[r] : r; } /* negative: a constant of the pool */
@@ -425,7 +427,7 @@ static void ov_change(VX *V, int r) { ov_undo(V, 0, r, V->cur[r]); V->cur[r] = o
 static Ins *ov_const(VX *V, int r) { /* what defines r, if that is a constant */
     OX *X = V->X;
     Ins *p;
-    if (r >= X->f->npin) { int k = -1 - X->def[r]; p = &V->consts.p[k]; } else { if (X->ndef[r] != 1 || V->var[r]) return NULL; p = X->def[r] < 0 ? &V->consts.p[-1 - X->def[r]] : &X->f->ins[X->def[r]]; }
+    if (r >= X->f->npin) { int k = -1 - X->def[r]; if (k < 0) return NULL; p = &V->consts.p[k]; } else { if (X->ndef[r] != 1 || V->var[r]) return NULL; p = X->def[r] < 0 ? &V->consts.p[-1 - X->def[r]] : &X->f->ins[X->def[r]]; }
     return p->op == I_ICONST || p->op == I_FCONST ? p : NULL;
 }
 static int ov_isint(VX *V, int r, int64_t *v) { Ins *p = r ? ov_const(V, r) : NULL; if (!p || p->op != I_ICONST) return 0; *v = p->ty == I64 ? p->u.i : (int32_t)p->u.i; return 1; }
@@ -603,6 +605,7 @@ static void ov_simplify(VX *V, Ins *p) {
             } else if (p->ty < F32 && k->u.f == k->u.f) { if (k->ty == F64) t.f = k->u.f; else t.g = (float)k->u.f; ov_mov(p, ov_int(V, p->ty, k->ty == F64 ? t.i : (int64_t)t.j)); }
         } else if ((q = ov_whole(V, p->a, I_BITS)) != NULL && V->X->f->reg[q->a] == V->X->f->reg[p->d]) ov_mov(p, q->a);
         break;
+    case I_F2H: if ((q = ov_whole(V, p->a, I_H2F)) != NULL) ov_mov(p, q->a); break; /* there and back */
     case I_SEL:
         if (ov_isint(V, p->a, &a)) ov_mov(p, a ? p->b : p->c);
         else if (p->b == p->c && ov_name(V, p->b) == ov_name(V, p->c)) ov_mov(p, p->b);
@@ -636,7 +639,7 @@ static int ov_find(VX *V, const Expr *e) { /* the register that has this value *
 static Ins *ov_base(VX *V, int r) { /* I_SLOT or I_GLOBAL, if that is what the address r comes from */
     OX *X = V->X;
     Ins *p;
-    if (r >= X->f->npin) p = &V->consts.p[-1 - X->def[r]]; else { if (V->var[r] || X->ndef[r] != 1) return NULL; p = X->def[r] < 0 ? &V->consts.p[-1 - X->def[r]] : &X->f->ins[X->def[r]]; }
+    if (r >= X->f->npin) { if (X->def[r] >= 0) return NULL; p = &V->consts.p[-1 - X->def[r]]; } else { if (V->var[r] || X->ndef[r] != 1) return NULL; p = X->def[r] < 0 ? &V->consts.p[-1 - X->def[r]] : &X->f->ins[X->def[r]]; }
     return p->op == I_SLOT || p->op == I_GLOBAL ? p : NULL;
 }
 static void ov_remember(VX *V, int k) { if (V->nrecent == 16) { memmove(V->recent, V->recent + 1, 15 * sizeof *V->recent); V->nrecent--; } V->recent[V->nrecent++] = k; }
@@ -669,6 +672,73 @@ static void ov_store(VX *V, const Ins *p) { /* the memory changes, but not where
     }
 }
 
+/* Constants in an address move into the instruction that uses it: x[i + 1] and x[i + 2] have
+   the same address then, 4 and 8 bytes further on. Only for numbers of 64 bits, where it makes
+   no difference which sum wraps around. */
+static int ov_make(VX *V, int at, int op, int ty, int a, int b) { /* a new instruction before number `at`, or the register that has its value */
+    OX *X = V->X;
+    Expr e;
+    Ins q;
+    int r;
+    memset(&e, 0, sizeof e);
+    e.op = (uint8_t)op; e.ty = (uint8_t)ty; e.mt = I64; e.an = ov_name(V, a); e.bn = ov_name(V, b);
+    if ((op == O_ADD || op == O_MUL) && e.an > e.bn) { int t = e.an; e.an = e.bn; e.bn = t; }
+    if ((r = ov_find(V, &e)) != 0 && X->f->reg[r] == X->f->reg[a]) return r;
+    memset(&q, 0, sizeof q);
+    q.op = (uint8_t)op; q.ty = q.mt = (uint8_t)ty; q.a = a; q.b = b; q.d = r = g_regs(X->C, I64, 1);
+    X->def = cc_xalloc(X->def, (size_t)(r + 2) * sizeof *X->def);
+    X->def[r] = 0; /* no constant */
+    if (V->more.n == V->cmoreat) V->moreat = cc_xalloc(V->moreat, (size_t)(V->cmoreat = V->cmoreat * 2 + 64) * sizeof *V->moreat);
+    V->moreat[V->more.n] = at;
+    il_put(&V->more, &q);
+    e.d = r; e.dname = ov_name(V, r); e.a = a; e.b = b;
+    ov_enter(V, &e);
+    return r;
+}
+static int ov_strip(VX *V, int at, int r, int depth, int64_t *c) { /* r without its constants, which are added to c */
+    Expr e;
+    int k, a, b, an, bn;
+    int64_t ca = 0, cb = 0, v;
+    if (depth > 8 || r >= V->X->f->npin || (k = V->made[r]) < 0 || k >= V->ne) return r;
+    e = V->e[k]; /* ov_make moves them */
+    if (e.d != r || e.dname != ov_name(V, r) || ir_class(e.ty) != I64 || e.mt != I64) return r;
+    an = ov_name(V, e.a); bn = ov_name(V, e.b);
+    if (!((an == e.an && bn == e.bn) || (an == e.bn && bn == e.an))) return r; /* an operand has changed since */
+    switch (e.op) {
+    case O_ADD:
+        if (ov_isint(V, e.b, &v)) { a = ov_strip(V, at, e.a, depth + 1, &ca); *c += ca + v; return a; }
+        a = ov_strip(V, at, e.a, depth + 1, &ca); b = ov_strip(V, at, e.b, depth + 1, &cb);
+        if (a == e.a && b == e.b) return r;
+        *c += ca + cb;
+        return ov_make(V, at, O_ADD, e.ty, a, b);
+    case O_SUB:
+        a = ov_strip(V, at, e.a, depth + 1, &ca); b = ov_strip(V, at, e.b, depth + 1, &cb);
+        if (a == e.a && b == e.b) return r;
+        *c += ca - cb;
+        return ov_make(V, at, O_SUB, e.ty, a, b);
+    case O_SHL: case O_MUL:
+        if (!ov_isint(V, e.b, &v) || (e.op == O_SHL ? v < 0 || v > 40 : v > 1ll << 40 || v < -(1ll << 40))) return r;
+        a = ov_strip(V, at, e.a, depth + 1, &ca);
+        if (a == e.a || ca > 1 << 20 || ca < -(1 << 20)) return r;
+        *c += e.op == O_SHL ? ca * (1ll << v) : ca * v;
+        return ov_make(V, at, e.op, e.ty, a, e.b);
+    }
+    return r;
+}
+static void ov_address(VX *V, int at) {
+    Ins p = V->X->f->ins[at];
+    int64_t c = 0;
+    int a = ov_strip(V, at, p.a, 0, &c), t;
+    Ins *base;
+    if (a == p.a) return;
+    if (p.u.i + c > 1 << 28 || p.u.i + c < -(1 << 28)) return;
+    /* a place in an array on the stack, whose number is known: the back end sees best if it is below the array or above it */
+    base = ov_base(V, a);
+    if (base && base->op == I_SLOT && (p.u.i + c < 0 || p.u.i + c >= V->X->f->slot[base->u.i].size)) return;
+    t = V->X->f->ins[at].op;
+    if (t == I_LOAD || t == I_STORE) { V->X->f->ins[at].a = a; V->X->f->ins[at].u.i += c; }
+}
+
 static void ov_ins(VX *V, int at) {
     OX *X = V->X;
     Func *f = X->f;
@@ -687,7 +757,9 @@ static void ov_ins(VX *V, int at) {
         for (k = 0; k < 10 && (m = ov_name(V, *u)) > 0 && V->from[m] && ov_name(V, V->from[m]) == V->fname[m] && V->from[m] != *u; k++) *u = V->from[m];
     }
     ov_simplify(V, p);
+    if (!X->C->host && (p->op == I_LOAD || p->op == I_STORE)) { ov_address(V, at); p = &f->ins[at]; }
     memset(&e, 0, sizeof e);
+    e.op = I_LABEL; /* none: 0 is O_ADD */
     if (p->op == I_LOAD && !p->vol) {
         Ins *b = ov_base(V, p->a);
         ov_load(V, &e, p);
@@ -700,16 +772,17 @@ static void ov_ins(VX *V, int at) {
         e.an = p->a ? ov_name(V, p->a) : 0; e.bn = p->b ? ov_name(V, p->b) : 0; e.cn = p->c ? ov_name(V, p->c) : 0;
         if ((p->op == O_ADD || p->op == O_MUL || p->op == O_AND || p->op == O_OR || p->op == O_XOR || p->op == O_EQ || p->op == O_NE) && e.an > e.bn) { int t = e.an; e.an = e.bn; e.bn = t; }
     }
-    if (e.op && (k = ov_find(V, &e)) != 0 && f->reg[k] == f->reg[p->d]) { p->ty = f->reg[p->d]; ov_mov(p, k); e.op = 0; }
+    if (e.op != I_LABEL && (k = ov_find(V, &e)) != 0 && f->reg[k] == f->reg[p->d]) { p->ty = f->reg[p->d]; ov_mov(p, k); e.op = I_LABEL; }
     if (p->op == I_STORE) { if (p->vol) { ov_change(V, MEM); V->nrecent = 0; } else ov_store(V, p); }
     else if (p->op == I_CALL || p->op == I_ASM || p->op == I_ATOM || p->op == I_X87 || p->op == I_FENCE || p->op == I_BARRIER || p->op == I_ALLOCA || (p->op == I_LOAD && p->vol)) { ov_change(V, MEM); V->nrecent = 0; }
     { int src = p->op == I_MOV ? p->a : 0, sname = src ? ov_name(V, src) : 0;
     for (n = h_defs(f, p, X->d), j = 0; j < n; j++) if (V->var[X->d[j]]) ov_change(V, X->d[j]);
     if (src && src != p->d && !op_pinned(X, src) && !op_pinned(X, p->d)) { int m = ov_name(V, p->d); if (ov_name(V, src) == sname) { V->from[m] = src; V->fname[m] = sname; } } }
-    if (e.op) {
-        e.d = p->d; e.dname = ov_name(V, p->d); e.a = p->a;
+    if (e.op != I_LABEL) {
+        e.d = p->d; e.dname = ov_name(V, p->d); e.a = p->a; e.b = p->b;
         /* i = i + 1: the operand has changed, so the key, which has its old name, still tells the truth */
         ov_enter(V, &e);
+        if (p->d < f->npin) V->made[p->d] = V->ne - 1;
         if (e.op == I_LOAD && e.mem >= 0) ov_remember(V, V->ne - 1);
     }
 }
@@ -731,6 +804,8 @@ static void op_values(OX *X) {
     defs = cc_xalloc(NULL, (size_t)(f->nreg + 1) * sizeof *defs);
     for (i = 0; i < f->nreg; i++) { V.var[i] = X->ndef[i] != 1; V.cur[i] = i; defs[i] = -1; }
     V.var[MEM] = 1;
+    V.made = cc_xalloc(NULL, (size_t)(f->nreg + 1) * sizeof *V.made);
+    for (i = 0; i <= f->nreg; i++) V.made[i] = -1;
     /* a register that is read where it may have no value yet: not simple either */
     { int *where = cc_xalloc(NULL, (size_t)(f->nreg + 1) * sizeof *where);
     for (i = 0; i < f->nreg; i++) where[i] = -1;
@@ -797,10 +872,18 @@ static void op_values(OX *X) {
     }
     /* the constants come first, after I_ENTRY */
     { IList l = {0};
-    for (i = 0; i < f->nins; i++) { il_put(&l, &f->ins[i]); if (!i) for (j = 0; j < V.consts.n; j++) il_put(&l, &V.consts.p[j]); }
+    { int *head = cc_xalloc(NULL, (size_t)(f->nins + 1) * sizeof *head), *after = cc_xalloc(NULL, (size_t)(V.more.n + 1) * sizeof *after);
+    for (i = 0; i < f->nins; i++) head[i] = -1;
+    for (j = V.more.n - 1; j >= 0; j--) { after[j] = head[V.moreat[j]]; head[V.moreat[j]] = j; }
+    for (i = 0; i < f->nins; i++) {
+        for (j = head[i]; j >= 0; j = after[j]) il_put(&l, &V.more.p[j]);
+        il_put(&l, &f->ins[i]);
+        if (!i) for (j = 0; j < V.consts.n; j++) il_put(&l, &V.consts.p[j]);
+    }
+    free(head); free(after); }
     il_take(X, &l); }
     op_pins(X);
-    free(V.var); free(V.cur); free(V.from); free(V.fname); free(V.e); free(V.undo); free(V.consts.p); free(V.cnext);
+    free(V.var); free(V.cur); free(V.made); free(V.more.p); free(V.moreat); free(V.from); free(V.fname); free(V.e); free(V.undo); free(V.consts.p); free(V.cnext);
     free(front); free(phi); free(mark); free(has); free(work); free(since); free(fnext); free(fblock); free(pnext); free(pvar); free(defs); free(dnext); free(dblock);
 }
 

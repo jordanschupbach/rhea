@@ -702,6 +702,7 @@ static void ph_body(CC *C, Sym *s, Tok *name, Type *ty, Sym *params) {
     e = *C->vlapre = nd_new(C, S_BLOCK, name, NULL, NULL, NULL);
     C->vlapre = NULL;
     *e = *ps_block(C);
+    s->brace = C->brace;
     s->body = first;
     sc_leave(C, mark);
     for (l = s->labels; l; l = l->next) if (!l->val) cc_error(C, l->tok, "there is no label '%s'", l->name->s);

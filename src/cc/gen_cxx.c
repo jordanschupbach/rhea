@@ -57,6 +57,7 @@ static int gc_call(CC *C, const char *name, int a, int throws) {
 /* Puts the call idx there; n: its node, or NULL and throws */
 static void gc_ins(CC *C, int idx, Node *n, int throws) {
     Eh *e = C->eh;
+    if (C->debug && n) dw_at(C, n->tok);
     if (C->cx && n) {
         throws = !n->post && !(n->cty && n->cty->nothrow == 1) && !(n->sym && n->sym->prelude);
         if (throws && n->x && fn_nothrow(C->cx, n->x)) throws = 0;

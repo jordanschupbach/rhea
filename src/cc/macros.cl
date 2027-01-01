@@ -14,6 +14,7 @@
 #define __opencl_c_fp64 1
 #endif
 #define cl_khr_byte_addressable_store 1
+#define cl_khr_fp16 1
 #define cl_khr_global_int32_base_atomics 1
 #define cl_khr_global_int32_extended_atomics 1
 #define cl_khr_local_int32_base_atomics 1
@@ -28,12 +29,21 @@
 #define __opencl_c_program_scope_global_variables 1
 #define __opencl_c_work_group_collective_functions 1
 #define __opencl_c_subgroups 1
+#ifdef RHEA_WAVES
+#define get_sub_group_size() __rh_wave_size()
+#define get_max_sub_group_size() __rh_wave_most()
+#define get_num_sub_groups() __rh_wave_count()
+#define get_enqueued_num_sub_groups() __rh_wave_count()
+#define get_sub_group_id() __rh_wave_id()
+#define get_sub_group_local_id() __rh_wave_lid()
+#else
 #define get_sub_group_size() (__rh_sub_groups() + (uint)(get_local_size(0) * get_local_size(1) * get_local_size(2)))
 #define get_max_sub_group_size() (__rh_sub_groups() + (uint)(get_enqueued_local_size(0) * get_enqueued_local_size(1) * get_enqueued_local_size(2)))
 #define get_num_sub_groups() 1u
 #define get_enqueued_num_sub_groups() 1u
 #define get_sub_group_id() 0u
 #define get_sub_group_local_id() (__rh_sub_groups() + (uint)get_local_linear_id())
+#endif
 #define __opencl_c_images 1
 #define __opencl_c_3d_image_writes 1
 #define __opencl_c_read_write_images 1
@@ -134,9 +144,22 @@
 #define HALF_MIN_10_EXP (-4)
 #define HALF_MIN_EXP (-13)
 #define HALF_RADIX 2
-#define HALF_MAX 0x1.ffcp15f
-#define HALF_MIN 0x1.0p-14f
-#define HALF_EPSILON 0x1.0p-10f
+#define HALF_MAX 0x1.ffcp15h
+#define HALF_MIN 0x1.0p-14h
+#define HALF_EPSILON 0x1.0p-10h
+#define M_E_H 2.718281828459045h
+#define M_LOG2E_H 1.4426950408889634h
+#define M_LOG10E_H 0.4342944819032518h
+#define M_LN2_H 0.6931471805599453h
+#define M_LN10_H 2.302585092994046h
+#define M_PI_H 3.141592653589793h
+#define M_PI_2_H 1.5707963267948966h
+#define M_PI_4_H 0.7853981633974483h
+#define M_1_PI_H 0.3183098861837907h
+#define M_2_PI_H 0.6366197723675814h
+#define M_2_SQRTPI_H 1.1283791670955126h
+#define M_SQRT2_H 1.4142135623730951h
+#define M_SQRT1_2_H 0.7071067811865476h
 #define FP_ILOGB0 INT_MIN
 #define FP_ILOGBNAN INT_MIN
 #define MAXFLOAT FLT_MAX

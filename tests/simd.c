@@ -74,6 +74,97 @@ static void compare(const char *name, cl_mem m, size_t local) {
 
 static int races(int i) { int j = 999 - i; return i % 3 != 1 && j % 3 != 1; } /* two work-items may write the second half of element i */
 
+/* Elements next to each other, at the same distance for each work-item: whole blocks of them
+   are read and written, and turned around in registers. n elements of size sz, `apart` from
+   item to item; what is between the blocks must stay as it is. The third kernel does what
+   Fourier transforms do: fill a private array, and write it out in blocks. */
+static void blocks(void) {
+    static const struct { const char *t; int sz, n, apart; } c[] = {
+        {"int", 4, 4, 4}, {"int", 4, 4, 5}, {"int", 4, 8, 8}, {"int", 4, 8, 11}, {"int", 4, 16, 16}, {"int", 4, 16, 40}, {"int", 4, 13, 16}, {"int", 4, 24, 24}, {"int", 4, 3, 3},
+        {"long", 8, 2, 3}, {"long", 8, 4, 4}, {"long", 8, 8, 8}, {"long", 8, 8, 21}, {"long", 8, 11, 12}, {"short", 2, 8, 8}, {"int2", 4, 16, 64}, {"int2", 4, 8, 10}, {"long2", 8, 8, 64}};
+    static const size_t locals[] = {16, 48, 7};
+    enum { ITEMS = 336 };
+    size_t t, l;
+    int i, j, k, dir;
+    for (t = 0; t < sizeof c / sizeof *c; t++) {
+        int pair = strchr(c[t].t, '2') != NULL, n = c[t].n, apart = c[t].apart, total = ITEMS * apart + 8, step = n % 5 ? 5 : 7;
+        char *s = malloc(20000), *q = s;
+        cl_long *in = malloc((size_t)total * 8), *out = malloc((size_t)total * 8);
+        void *raw = malloc((size_t)total * 8);
+        cl_program p;
+        cl_mem v[2];
+        for (dir = 0; dir < 2; dir++) { /* 1: written in another order */
+            q += sprintf(q, "kernel void k%d(global const %s *x, global %s *y) { size_t i = get_global_id(0) * %d;\n", dir, pair ? (c[t].sz == 4 ? "int" : "long") : c[t].t, pair ? (c[t].sz == 4 ? "int" : "long") : c[t].t, apart);
+            for (j = 0; j < n; j++) q += sprintf(q, "%s v%d = x[i + %d];\n", c[t].sz == 8 ? "long" : c[t].sz == 4 ? "int" : "short", j, 3 + (dir ? n - 1 - j : j));
+            for (j = 0; j < n; j++) q += sprintf(q, "%s w%d = v%d * 3 + %d;\n", c[t].sz == 8 ? "long" : c[t].sz == 4 ? "int" : "short", j, j, j);
+            for (j = 0; j < n; j++) { k = dir ? j * step % n : j; q += sprintf(q, "y[i + %d] = w%d;\n", 3 + k, k); }
+            q += sprintf(q, "}\n");
+        }
+        /* n is a multiple of 8 for pairs: elements of the private array are pairs */
+        if (pair) {
+            q += sprintf(q, "kernel void k2(global const %s *x, global %s *y) { ulong i = get_global_id(0), g = get_group_id(0), b, at = i * %d; %s a[%d];\n", c[t].t, c[t].t, apart / 2, c[t].t, n / 2);
+            q += sprintf(q, "for (b = 0; b < %d; b++) for (ulong e = 0; e < 2; e++) a[b + e * %d] = x[at + b + e * %d] * 3 - (int)g;\n", n / 4, n / 4, n / 4);
+            q += sprintf(q, "for (b = 0; b < %d; b += 4) { %s p0 = a[b], p1 = a[b + 1], p2 = a[b + 2], p3 = a[b + 3]; y[at + b] = p0; y[at + (b + 1)] = p1; y[at + b + 2] = p2; y[at + (b + 4) - 1] = p3; } }\n", n / 2, c[t].t);
+        }
+        p = build(s, "");
+        for (i = 0; i < total; i++) in[i] = (i * 2654435761ll) >> 7;
+#define PUT(i, x) (c[t].sz == 8 ? (void)(((cl_long *)raw)[i] = (x)) : c[t].sz == 4 ? (void)(((int *)raw)[i] = (int)(x)) : (void)(((short *)raw)[i] = (short)(x)))
+#define GET(i) (c[t].sz == 8 ? ((cl_long *)raw)[i] : c[t].sz == 4 ? ((int *)raw)[i] : ((short *)raw)[i])
+        for (i = 0; i < total; i++) PUT(i, in[i]);
+        for (i = 0; i < total; i++) in[i] = GET(i);
+        v[0] = buffer((size_t)(total * c[t].sz), raw);
+        for (dir = 0; dir < 2 + pair; dir++) for (l = 0; l < 3; l++) {
+            char name[8];
+            cl_kernel f;
+            size_t g = ITEMS;
+            int bad = 0;
+            sprintf(name, "k%d", dir);
+            f = kernel(p, name);
+            for (i = 0; i < total; i++) { PUT(i, -5 - i); out[i] = GET(i); }
+            v[1] = buffer((size_t)(total * c[t].sz), raw);
+            for (i = 0; i < ITEMS; i++) for (j = 0; j < n; j++) {
+                if (dir < 2) out[i * apart + 3 + j] = in[i * apart + 3 + (dir ? n - 1 - j : j)] * 3 + j;
+                else out[i * apart + j] = in[i * apart + j] * 3 - i / (int)locals[l];
+            }
+            for (i = 0; i < total; i++) { PUT(i, out[i]); out[i] = GET(i); }
+            args(f, 2, v);
+            OK(clEnqueueNDRangeKernel(Q, f, 1, NULL, &g, &locals[l], 0, NULL, NULL));
+            OK(clEnqueueReadBuffer(Q, v[1], CL_TRUE, 0, (size_t)(total * c[t].sz), raw, 0, NULL, NULL));
+            for (i = 0; i < total; i++) if (GET(i) != out[i] && !bad++) printf("%d of %s, %d apart, kernel %d, groups of %d: at %d %lld, not %lld\n", n, c[t].t, apart, dir, (int)locals[l], i, (long long)GET(i), (long long)out[i]);
+            IS(bad, 0);
+            clReleaseMemObject(v[1]); clReleaseKernel(f);
+        }
+#undef PUT
+#undef GET
+        clReleaseMemObject(v[0]); clReleaseProgram(p);
+        free(s); free(in); free(out); free(raw);
+    }
+}
+
+/* Addresses with constants in them, which move into the instructions: that must not change numbers of 32 bits that wrap around. */
+static const char wrapsrc[] =
+"kernel void wraps(global const int *x, global int *y, uint n, int m) { size_t i = get_global_id(0); uint u = (uint)i; int s = (int)i; int a[16]; ulong b = i & 7;\n"
+"  for (int j = 0; j < 16; j++) a[j] = x[j] + s;\n"
+"  int r = x[(u + 0xfffffff0u) + 16u] + x[(u - n) + n] * 3 + x[((u + 1u) * 2u - 2u) / 2u] * 5;\n"
+"  r += a[b] * 7 + a[b + 1] * 11 + a[(b + 2) * 2 - b - 2] * 13 + a[8 + b] * 17 + a[15 - b] * 19 + x[((i + 3) << 1) - i - i] + x[(i + 1) * 4 - i * 4 + m];\n"
+"  y[i] = r; }\n";
+static void wraps(cl_mem bx, cl_mem by) {
+    static const size_t locals[] = {8, 40, 5};
+    cl_program p = build(wrapsrc, "");
+    cl_uint n = 4000000000u;
+    int i, m = -3, t;
+    for (t = 0; t < 3; t++) {
+        cl_kernel q = kernel(p, "wraps");
+        OK(clSetKernelArg(q, 0, sizeof bx, &bx)); OK(clSetKernelArg(q, 1, sizeof by, &by)); OK(clSetKernelArg(q, 2, 4, &n)); OK(clSetKernelArg(q, 3, 4, &m));
+        go(q, locals[t]);
+#define A(k) (x[k] + i)
+        for (i = 0; i < N; i++) { int b = i & 7; want[i] = x[i] + x[i] * 3 + x[i] * 5 + A(b) * 7 + A(b + 1) * 11 + A(b + 2) * 13 + A(8 + b) * 17 + A(15 - b) * 19 + x[6] + x[1]; }
+#undef A
+        compare("wraps", by, locals[t]); clReleaseKernel(q);
+    }
+    clReleaseProgram(p);
+}
+
 int main(void) {
     static const size_t locals[] = {1, 4, 8, 20, 40, 125, 200};
     cl_program p;
@@ -246,6 +337,8 @@ int main(void) {
         for (i = 0; i < N; i++) { int a = i % 20, b = i / 20 % 10, c = i / 200; want[i] = a % 5 + 10 * (b % 2) + 100 * (c % 5) + 1000 * (a / 5); }
         compare("planes", by, 5); clReleaseKernel(q);
     }
+    wraps(bx, by);
+    blocks();
     clReleaseMemObject(bx); clReleaseMemObject(by); clReleaseProgram(p);
     return finish();
 }

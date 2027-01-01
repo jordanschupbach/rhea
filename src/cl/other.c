@@ -5,25 +5,26 @@ NOCREATE(cl_mem, clCreatePipe, (cl_context c, cl_mem_flags f, cl_uint size, cl_u
 
 API(cl_int, clGetPipeInfo, (cl_mem m, cl_pipe_info what, size_t cap, void *out, size_t *ret)) { return CL_INVALID_MEM_OBJECT; }
 
-API(cl_int, clGetKernelSubGroupInfo, (cl_kernel k, cl_device_id d, cl_kernel_sub_group_info what, size_t nin, const void *in, size_t cap, void *out, size_t *ret)) { /* a sub-group is a whole work-group */
-    size_t v[3] = {1, 1, 1}, n = nin / sizeof *v, i;
+API(cl_int, clGetKernelSubGroupInfo, (cl_kernel k, cl_device_id d, cl_kernel_sub_group_info what, size_t nin, const void *in, size_t cap, void *out, size_t *ret)) { /* on the CPU a sub-group is a whole work-group */
+    size_t v[3] = {1, 1, 1}, n = nin / sizeof *v, i, most;
     int x;
     if (!ISOBJ(k, MAGIC_KERNEL)) return CL_INVALID_KERNEL;
     if (!d && k->prog->ndev == 1) d = k->prog->dev[0];
     if (!d || (x = prog_dev(k->prog, d)) < 0 || k->index[x] < 0) return CL_INVALID_DEVICE;
+    most = d->subgroups ? d->wave : RH_SUBGROUP;
     switch (what) {
     case CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE: case CL_KERNEL_SUB_GROUP_COUNT_FOR_NDRANGE:
         if (!in || nin % sizeof *v || n < 1 || n > 3) return CL_INVALID_VALUE;
         memcpy(v, in, nin);
         for (i = 1; i < 3; i++) v[0] *= v[i];
-        INFO(size_t, what == CL_KERNEL_SUB_GROUP_COUNT_FOR_NDRANGE ? 1 : v[0]);
+        INFO(size_t, what == CL_KERNEL_SUB_GROUP_COUNT_FOR_NDRANGE ? (v[0] + most - 1) / most : v[0] < most ? v[0] : most);
     case CL_KERNEL_LOCAL_SIZE_FOR_SUB_GROUP_COUNT:
         if (!in || nin != sizeof n || (out && (cap % sizeof *v || cap < sizeof *v || cap > sizeof v))) return CL_INVALID_VALUE;
         memcpy(&n, in, sizeof n);
         v[0] = kern_maxgroup(k, d, x);
-        if (n != 1) v[0] = v[1] = v[2] = 0;
+        if (d->subgroups ? !n || n > v[0] / most : n != 1) v[0] = v[1] = v[2] = 0; else if (d->subgroups) v[0] = n * most;
         return info(v, out ? cap : sizeof v, cap, out, ret);
-    case CL_KERNEL_MAX_NUM_SUB_GROUPS: INFO(size_t, 1);
+    case CL_KERNEL_MAX_NUM_SUB_GROUPS: INFO(size_t, d->subgroups ? (kern_maxgroup(k, d, x) + most - 1) / most : 1);
     case CL_KERNEL_COMPILE_NUM_SUB_GROUPS: INFO(size_t, 0);
     }
     return CL_INVALID_VALUE;
