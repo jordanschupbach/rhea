@@ -14663,10 +14663,11 @@ static void RCC_ownexit(RCC_State *S, int need);
 
 /* Running from memory: what mingw-w64 has in no DLL, such as its printf. */
 static void RCC_memlibs(RCC_State *S) {
-    int i;
+    int i, at;
     for (i = 1; i < S->nlsym && !(S->lsym[i].sec == RCC_SEC_UNDEF && S->lsym[i].refd && !RCC_hostsym(S, S->lsym[i].name)); i++) {}
     if (i == S->nlsym || S->nostdlib) return;
-    RCC_ownexit(S, S->lsym[RCC_global(S, "atexit")].sec == RCC_SEC_UNDEF); /* the library uses it too */
+    at = RCC_global(S, "atexit"); /* the library uses it too; this may move S->lsym */
+    RCC_ownexit(S, S->lsym[at].sec == RCC_SEC_UNDEF);
     RCC_crtlibs(S);
     RCC_ownimports(S);
     for (i = 1; i < S->nlsym; i++)
