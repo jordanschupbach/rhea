@@ -42,17 +42,24 @@ static Stmt *list(int depth, int loop, int sw) {
 }
 
 #define P(...) (out += sprintf(out, __VA_ARGS__))
+static char round_[16] = "0"; /* the counter of the loop around it */
 /* conditions: some with && and ||, which are jumps too */
 static void cond(const Stmt *s) {
-    switch (s->a % 4) {
+    switch (s->a % 7) {
+    case 4: P("(u >> %d & 1)", s->b); break; /* from here on: the same for all, if they are in the same round */
+    case 5: P("((u + %s) %% %d == 0)", round_, s->b + 1); break;
+    case 6: P("(u & %d && %s != %d)", s->a & 31, round_, s->b % 3); break;
     case 0: P("(x >> %d & 1)", s->b); break;
     case 1: P("(x & %d && y %% 3 != %d)", s->a & 31, s->b % 3); break;
     case 2: P("(x %% %u == 0 || (y & %d && x %% 5 < 3))", (unsigned)s->b + 1, s->a & 15); break;
     default: P("(!(y & %d) || x & %d)", 1 << s->b, s->a & 7);
     }
 }
-static int test(const Stmt *s, uint32_t x, uint32_t y) {
-    switch (s->a % 4) {
+static int test(const Stmt *s, uint32_t x, uint32_t y, uint32_t u, uint32_t round) {
+    switch (s->a % 7) {
+    case 4: return u >> s->b & 1;
+    case 5: return (u + round) % ((uint32_t)s->b + 1) == 0;
+    case 6: return u & (uint32_t)(s->a & 31) && round != (uint32_t)s->b % 3;
     case 0: return x >> s->b & 1;
     case 1: return x & (uint32_t)(s->a & 31) && y % 3 != (uint32_t)s->b % 3;
     case 2: return x % ((uint32_t)s->b + 1) == 0 || (y & (uint32_t)(s->a & 15) && x % 5 < 3);
@@ -62,12 +69,13 @@ static int test(const Stmt *s, uint32_t x, uint32_t y) {
 
 static void print(const Stmt *s) {
     static int n;
+    char old[16];
     const Stmt *c;
     int i;
     for (; s; s = s->next) switch (s->op) {
     case SET: P("x = x * 33 + %d; y ^= x >> 7;\n", s->a); break;
     case IF: P("if "); cond(s); P(" {\n"); print(s->body); if (s->other) { P("} else {\n"); print(s->other); } P("}\n"); break;
-    case FOR: n++; P("for (int i%d = 0; i%d < %d; i%d++) {\nif (fuel-- <= 0) return x ^ y;\n", n, n, s->b, n); print(s->body); P("}\n"); break;
+    case FOR: n++; P("for (int i%d = 0; i%d < %d; i%d++) {\nif (fuel-- <= 0) return x ^ y;\n", n, n, s->b, n); strcpy(old, round_); sprintf(round_, "i%d", n); print(s->body); strcpy(round_, old); P("}\n"); break;
     case DO: P("do {\nif (fuel-- <= 0) return x ^ y;\n"); print(s->body); P("} while "); cond(s); P(";\n"); break;
     case SWITCH: /* each statement is a case, and goes on with the next */
         P("switch (y %% %d) {\n", s->b + 2);
@@ -82,20 +90,24 @@ static void print(const Stmt *s) {
     }
 }
 
-typedef struct { uint32_t x, y, ret; int fuel, label; } State;
+typedef struct { uint32_t x, y, ret, u, round; int fuel, label; } State;
 static int run(const Stmt *s, State *v) { /* gives how it was left: 0 at the end, or BREAK, CONTINUE, RETURN, GOTO */
     int r = 0, i, n;
+    uint32_t round;
     const Stmt *c;
     for (; s && !r; s = s->next) switch (s->op) {
     case SET: v->x = v->x * 33 + (uint32_t)s->a; v->y ^= v->x >> 7; break;
-    case IF: r = run(test(s, v->x, v->y) ? s->body : s->other, v); break;
+    case IF: r = run(test(s, v->x, v->y, v->u, v->round) ? s->body : s->other, v); break;
     case FOR: case DO:
+        round = v->round;
         for (i = 0; s->op == DO || i < s->b; i++) {
             if (v->fuel-- <= 0) { v->ret = v->x ^ v->y; return RETURN; }
+            if (s->op == FOR) v->round = (uint32_t)i;
             r = run(s->body, v);
             if (r == CONTINUE) r = 0;
-            if (r || (s->op == DO && !test(s, v->x, v->y))) break;
+            if (r || (s->op == DO && !test(s, v->x, v->y, v->u, v->round))) break;
         }
+        v->round = round;
         if (r == BREAK) r = 0;
         break;
     case SWITCH:
@@ -138,12 +150,12 @@ int main(void) {
     start();
     for (i = 0; i < TREES; i++) {
         tree[i] = list(5, 0, 0);
-        P("uint t%d(uint x) {\nuint y = x ^ 0x5555; int fuel = 60;\n", i);
+        P("uint t%d(uint x, uint u) {\nuint y = x ^ 0x5555; int fuel = 60;\n", i);
         print(tree[i]);
         P("return x * 3 + y;\n}\n");
     }
     for (i = 0; i < GRAPHS; i++) {
-        P("uint g%d(uint x) {\nint fuel = 50;\n", i);
+        P("uint g%d(uint x, uint u) {\nint fuel = 50;\n", i);
         for (j = 0; j < NODES; j++) {
             for (k = 0; k < 2; k++) to[i][j][k] = (int)rnd(NODES);
             P("N%d: x = x * 33 + %d; if (fuel-- <= 0) return x; if (x >> 9 & 1) goto N%d; goto N%d;\n", j, j, to[i][j][1], to[i][j][0]);
@@ -151,7 +163,7 @@ int main(void) {
         P("}\n");
     }
     for (i = 0; i < TREES + GRAPHS; i++) /* the barrier is after different ways through the function */
-        P("kernel void k%d(global const uint *in, global uint *out, local uint *l) {\nsize_t i = get_global_id(0), j = get_local_id(0);\nuint s = 0;\nfor (uint r = 0; r < 2; r++) {\nl[j] = %c%d(in[i] + r * 77);\nbarrier(CLK_LOCAL_MEM_FENCE);\ns = s * 3 + l[j] + 7 * l[(j + 1) %% %d];\nbarrier(CLK_LOCAL_MEM_FENCE);\n}\nout[i] = s;\n}\n", i, i < TREES ? 't' : 'g', i < TREES ? i : i - TREES, GROUP);
+        P("kernel void k%d(global const uint *in, global uint *out, local uint *l) {\nsize_t i = get_global_id(0), j = get_local_id(0);\nuint s = 0;\nfor (uint r = 0; r < 2; r++) {\nl[j] = %c%d(in[i] + r * 77, r * 21 + 5);\nbarrier(CLK_LOCAL_MEM_FENCE);\ns = s * 3 + l[j] + 7 * l[(j + 1) %% %d];\nbarrier(CLK_LOCAL_MEM_FENCE);\n}\nout[i] = s;\n}\n", i, i < TREES ? 't' : 'g', i < TREES ? i : i - TREES, GROUP);
     p = build(src, "");
     for (i = 0; i < ITEMS; i++) in[i] = rnd(1u << 30);
     a = buffer(sizeof in, in);
@@ -172,7 +184,7 @@ int main(void) {
                 State s;
                 uint32_t x = in[j] + (uint32_t)r * 77;
                 memset(&s, 0, sizeof s);
-                s.x = x;
+                s.x = x; s.u = (uint32_t)r * 21 + 5;
                 if (i < TREES) { s.y = x ^ 0x5555; s.fuel = 60; v[j] = run(tree[i], &s) == RETURN ? s.ret : s.x * 3 + s.y; }
                 else { s.fuel = 50; v[j] = graph(i - TREES, &s); }
             }

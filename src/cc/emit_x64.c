@@ -1159,13 +1159,15 @@ static void x_wait(X64 *X, int b, int k) { /* the lanes in k have to go to block
     g_rm(X, 0, 0x09, RAX, RBP, FR_PEND + 4 * b);
 }
 
+static int x_goes(X64 *X, int b, int s) { XBlk *B = &X->b[b]; return !B->div || B->go[B->succ[0] != s]; }
+
 static void x_end(X64 *X, int b) { /* of a block */
     XBlk *B = &X->b[b];
     int i = B->to - 1, op = B->to > B->from ? X->ins[i].op : 0, F = b + 1, T, c;
     if (op == I_RET) { if (B->div) x_lost(X, "several ends"); g_imm(X, 0, RAX, 0); x_jmp(X, X->resume[0]); return; }
     if (op != I_BR && op != I_BRZ) {
         T = op == I_JMP ? B->succ[0] : F;
-        if (!B->div || T <= b) { if (T != F || X->b[F].entry) x_jmp(X, X->b[T].lbody); return; }
+        if (T <= b || x_goes(X, b, T)) { if (T != F || X->b[F].entry) x_jmp(X, X->b[T].lbody); return; }
         x_wait(X, T, 1);
         if (B->nxt != F) x_jmp(X, X->b[B->nxt].lentry);
         return;
@@ -1174,12 +1176,13 @@ static void x_end(X64 *X, int b) { /* of a block */
     c = X->u[3 * i];
     if (!B->varies) { /* all go the same way */
         int cc = CC_NE, l;
-        if (T == F) { if (!B->div) { if (X->b[F].entry) x_jmp(X, X->b[F].lbody); } else { x_wait(X, T, 1); if (B->nxt != F) x_jmp(X, X->b[B->nxt].lentry); } X->fused = 0; return; }
+        if (T == F) { if (x_goes(X, b, F)) { if (X->b[F].entry) x_jmp(X, X->b[F].lbody); } else { x_wait(X, T, 1); if (B->nxt != F) x_jmp(X, X->b[B->nxt].lentry); } X->fused = 0; return; }
         if (X->fused == c) cc = X->fcc; else { int r = g_src(X, c, RAX); g_rr(X, 0, 0x85, r, r); }
         X->fused = 0;
         if (op == I_BRZ) cc ^= 1;
-        if (!B->div) { x_jcc(X, cc, X->b[T].lbody); if (X->b[F].entry) x_jmp(X, X->b[F].lbody); return; }
-        if (T <= b) { x_jcc(X, cc, X->b[T].lbody); x_wait(X, F, 1); }
+        if (x_goes(X, b, T) && x_goes(X, b, F)) { x_jcc(X, cc, X->b[T].lbody); if (X->b[F].entry) x_jmp(X, X->b[F].lbody); return; }
+        if (x_goes(X, b, T)) { x_jcc(X, cc, X->b[T].lbody); x_wait(X, F, 1); }
+        else if (x_goes(X, b, F)) { x_jcc(X, cc ^ 1, X->b[F].lbody); x_wait(X, T, 1); }
         else {
             int e = x_label(X);
             l = x_label(X);

@@ -23,6 +23,7 @@ typedef struct { int val, blk, *arg; } XPhi;
 typedef struct {
     int from, to, succ[2], nsucc, *pred, npred, idom, ipdom, depth;
     uint8_t dead, div, varies, entry; /* div: perhaps not for all lanes; varies: its branch is */
+    uint8_t go[2];       /* all lanes that are here go on to this successor at once: nobody waits on the way */
     int nxt;             /* the first block that lanes may wait for after this one */
     int lentry, lbody;
 } XBlk;
@@ -481,6 +482,30 @@ static int x_shared(X64 *X) { /* a scalar that some lanes change, while others w
     return news;
 }
 
+/* No lanes wait at block s while others are at the end of b. That is so if all came together
+   from a block a that leads to both: whoever waits at s was at a in the same round of all loops
+   around it, and between a and s no lanes part. */
+static int x_alone(X64 *X, int b, int s) {
+    int nw = (X->nb + 31) / 32, a = b, i, l, n;
+    for (n = 0; n < 16; n++, a = X->b[a].idom) { /* more would only take time */
+        for (i = a; i < s; i++) if (!X->b[i].dead && X->b[i].varies && x_dominates(X, a, i)) return 0;
+        for (l = 0; l < X->nb && !(BIT(X->loops + l * nw, a) && !BIT(X->loops + l * nw, s)); l++) {}
+        if (l == X->nb && x_dominates(X, a, s)) return 1;
+        if (!a) return 0;
+    }
+    return 0;
+}
+static int x_direct(X64 *X, int b, int s) { /* the lanes at the end of b, which all go to s, below it, need not look for others first */
+    int nw = (X->nb + 31) / 32, i, l, last;
+    if (s - b > 32) return 0;
+    for (l = 0; l < b; l++) { /* a loop around b that it is no part of: who knows */
+        for (last = X->nb - 1; last > l && !BIT(X->loops + l * nw, last); last--) {}
+        if (last > b && !BIT(X->loops + l * nw, b)) return 0;
+    }
+    for (i = b + 1; i <= s; i++) if (!X->b[i].dead && (!X->b[i].div || !x_alone(X, b, i))) return 0;
+    return 1;
+}
+
 static void x_shapes(X64 *X) {
     int i, j, more, again;
     for (i = 0; i < X->nv; i++) { X->v[i].web = i; if (X->v[i].undef) X->v[i].sh = SH_U; }
@@ -519,7 +544,12 @@ static void x_shapes(X64 *X) {
         }
         if (best == X->nb) x_lost(X, "no way on");
         X->b[i].nxt = best;
-        X->b[best].entry = 1;
+    }
+    for (i = 0; i < X->nb; i++) if (!X->b[i].dead && (X->b[i].div || X->b[i].varies)) {
+        XBlk *B = &X->b[i];
+        int waits = B->varies;
+        for (j = 0; j < B->nsucc; j++) { B->go[j] = B->div && !B->varies && (B->succ[j] <= i || x_direct(X, i, B->succ[j])); waits |= !B->go[j]; }
+        if (waits || (B->div && B->entry)) X->b[B->nxt].entry = 1;
     }
 }
 
