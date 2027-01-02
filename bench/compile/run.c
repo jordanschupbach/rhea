@@ -321,7 +321,7 @@ static void in_process(const char *self, const Impl *im, int n) {
         double b, a;
         FILE *p;
         names[i] = im[i].name;
-        snprintf(cmd, sizeof cmd, "OCL_ICD_VENDORS='%s' %s=%s CUDA_CACHE_DISABLE=1 __GL_SHADER_DISK_CACHE=0 MESA_SHADER_CACHE_DISABLE=true POCL_KERNEL_CACHE=0 '%s' -jit %s '%s'",
+        snprintf(cmd, sizeof cmd, "OCL_ICD_VENDORS='%s' %s=%s RHEA_CACHE=0 CUDA_CACHE_DISABLE=1 __GL_SHADER_DISK_CACHE=0 MESA_SHADER_CACHE_DISABLE=true POCL_KERNEL_CACHE=0 '%s' -jit %s '%s'",
                  im[i].vendors, im[i].env, im[i].val, self, im[i].kind, im[i].what);
         if (!(p = popen(cmd, "r"))) continue;
         while (fgets(line, sizeof line, p)) if (sscanf(line, "%31s %lf %lf %d %d", name, &b, &a, &j, &k) == 5)

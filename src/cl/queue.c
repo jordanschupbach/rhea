@@ -70,6 +70,7 @@ static void event_status(cl_event e, cl_int s) {
     Callback *run = NULL, **end = &run, **p, *b;
     pthread_mutex_lock(&G);
     e->status = s;
+    if (s < 0 && s != CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST && e->queue) e->queue->failed = s;
     if (s >= 0) { cl_ulong t = now(), *v = &e->time[CL_QUEUED - s]; if (!*v) *v = t; }
     else { int i; for (i = 1; i < 4; i++) if (!e->time[i]) e->time[i] = now(); }
     for (p = &e->cb; (b = *p) != NULL;) if (s <= b->type) { *p = b->next; b->next = NULL; *end = b; end = &b->next; } else p = &b->next;
@@ -122,6 +123,7 @@ static void queue_step(cl_command_queue q, cl_event *p, cl_event e, cl_int s) {
     for (i = 0; i < n; i++) event_cleanup(more[i]);
     pthread_mutex_lock(&G);
     q->late = 1;
+    if (s < 0 && s != CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST) q->failed = s;
     if (!timed) for (i = 0; i < n; i++) if (!more[i]->cb) more[i]->status = s; /* the others after that, in their order */
     pthread_cond_broadcast(&Gcond);
     pthread_mutex_unlock(&G);
@@ -448,11 +450,14 @@ static cl_int cmd_submit(cl_event e, cl_bool blocking, cl_event *out) { /* e bel
 
 API(cl_int, clFlush, (cl_command_queue q)) { return ISOBJ(q, MAGIC_QUEUE) ? CL_SUCCESS : CL_INVALID_COMMAND_QUEUE; }
 API(cl_int, clFinish, (cl_command_queue q)) {
+    cl_int e;
     if (!ISOBJ(q, MAGIC_QUEUE)) return CL_INVALID_COMMAND_QUEUE;
     pthread_mutex_lock(&G);
     queue_wait(q, NULL);
+    e = q->failed; /* or else nobody would know */
+    q->failed = 0;
     pthread_mutex_unlock(&G);
-    return CL_SUCCESS;
+    return e;
 }
 
 static cl_int enq_rw(cl_command_queue q, cl_mem m, cl_bool block, size_t off, size_t size, void *p, cl_uint n, const cl_event *wait, cl_event *out, int write) {

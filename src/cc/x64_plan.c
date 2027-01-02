@@ -50,6 +50,7 @@ typedef struct {
     XPhi *phi; int nphi, cphi;
     int *in, *out;       /* during the construction of SSA: value of each register at both ends of blocks */
     uint32_t *loops;     /* for each block that begins a loop: the blocks of it */
+    int *head, nhead, *last; /* the blocks that begin loops, and the last block of each of these */
     uint32_t *pdom;
     XWeb *w; int nw;
     int *num;            /* the web of each value */
@@ -61,6 +62,7 @@ typedef struct {
     Buf code, pool;
     XFix *fix; int nfix, cfix;
     XFix *pfix; int npfix, cpfix;
+    int *at; int nat, cat;  /* where the code contains addresses of program-scope constants */
     int *lab; int nlab, clab;
     int cur;             /* the block */
     int hi;              /* k7 is k1 >> 8 */
@@ -177,7 +179,11 @@ static void x_graph(X64 *X) { /* dominators, loops, and what comes after a branc
         SETBIT(l, h); SETBIT(l, i);
         for (more = 1; more; ) for (more = 0, k = X->nb - 1; k > h; k--) if (BIT(l, k)) { int q; for (q = 0; q < X->b[k].npred; q++) if (!BIT(l, X->b[k].pred[q])) { SETBIT(l, X->b[k].pred[q]); more = 1; } }
     }
-    for (i = 0; i < X->nb; i++) for (j = 0; j < X->nb; j++) if (BIT(X->loops + j * nw, i)) X->b[i].depth++;
+    X->head = x_alloc(X, (size_t)X->nb * sizeof(int)); X->last = x_alloc(X, (size_t)X->nb * sizeof(int)); X->nhead = 0;
+    for (i = 0; i < X->nb; i++) if (BIT(X->loops + i * nw, i)) {
+        X->head[X->nhead++] = i;
+        for (j = i; j < X->nb; j++) if (BIT(X->loops + i * nw, j)) { X->b[j].depth++; X->last[i] = j; }
+    }
     for (i = 0; i < X->nb; i++) for (j = 0; j < nw; j++) X->pdom[i * nw + j] = ~0u;
     for (more = 1; more; ) for (more = 0, i = X->nb - 1; i >= 0; i--) if (!X->b[i].dead) {
         for (j = 0; j < nw; j++) t[j] = X->b[i].nsucc ? ~0u : 0;
@@ -388,14 +394,14 @@ static int x_meet(X64 *X, int b) { /* where lanes that part at the end of b are 
     return j;
 }
 static int x_diverge(X64 *X, int b) { /* lanes may take different ways at the end of b */
-    int nw = (X->nb + 31) / 32, j, i, k, n, more, news = 0, *lab, l;
+    int nw = (X->nb + 31) / 32, j, i, k, n, more, news = 0, *lab, l, h;
     uint32_t *in = x_alloc(X, (size_t)nw * 4);
     if ((j = x_meet(X, b)) < 0) x_lost(X, "lanes that do not meet again");
     lab = x_alloc(X, (size_t)X->nb * sizeof(int)); /* which way led here: a successor + 1; its own number + 1 where ways meet */
     X->b[b].varies = 1;
-    for (l = 0; l < X->nb; l++) if (BIT(X->loops + l * nw, b)) { /* all lanes have to be in the same round: one jump back, from the last block */
+    for (h = 0; h < X->nhead; h++) if (l = X->head[h], BIT(X->loops + l * nw, b)) { /* all lanes have to be in the same round: one jump back, from the last block */
         for (n = 0, k = 0; k < X->b[l].npred; k++) n += X->b[l].pred[k] >= l;
-        for (k = X->nb - 1; !BIT(X->loops + l * nw, k); k--) {}
+        k = X->last[l];
         for (i = 0; i < X->b[k].nsucc && X->b[k].succ[i] != l; i++) {}
         if (n != 1 || i == X->b[k].nsucc) x_lost(X, "a loop with several jumps back");
     }
@@ -422,7 +428,7 @@ static int x_diverge(X64 *X, int b) { /* lanes may take different ways at the en
             first = l;
         }
     }
-    for (l = 0; l < X->nb; l++) if (BIT(X->loops + l * nw, b) && !BIT(X->loops + l * nw, j)) { /* lanes leave this loop at different times */
+    for (h = 0; h < X->nhead; h++) if (l = X->head[h], BIT(X->loops + l * nw, b) && !BIT(X->loops + l * nw, j)) { /* lanes leave this loop at different times */
         uint32_t *L = X->loops + l * nw;
         for (i = 0; i < X->n; i++) if (!x_skip(X, i)) {
             int B = -1, m;
@@ -486,28 +492,26 @@ static int x_shared(X64 *X) { /* a scalar that some lanes change, while others w
    from a block a that leads to both: whoever waits at s was at a in the same round of all loops
    around it, and between a and s no lanes part. */
 static int x_alone(X64 *X, int b, int s) {
-    int nw = (X->nb + 31) / 32, a = b, i, l, n;
+    int nw = (X->nb + 31) / 32, a = b, i, l, n, h;
     for (n = 0; n < 16; n++, a = X->b[a].idom) { /* more would only take time */
         for (i = a; i < s; i++) if (!X->b[i].dead && X->b[i].varies && x_dominates(X, a, i)) return 0;
-        for (l = 0; l < X->nb && !(BIT(X->loops + l * nw, a) && !BIT(X->loops + l * nw, s)); l++) {}
-        if (l == X->nb && x_dominates(X, a, s)) return 1;
+        for (h = 0; h < X->nhead && !(l = X->head[h], BIT(X->loops + l * nw, a) && !BIT(X->loops + l * nw, s)); h++) {}
+        if (h == X->nhead && x_dominates(X, a, s)) return 1;
         if (!a) return 0;
     }
     return 0;
 }
 static int x_direct(X64 *X, int b, int s) { /* the lanes at the end of b, which all go to s, below it, need not look for others first */
-    int nw = (X->nb + 31) / 32, i, l, last;
+    int nw = (X->nb + 31) / 32, i, l;
     if (s - b > 32) return 0;
-    for (l = 0; l < b; l++) { /* a loop around b that it is no part of: who knows */
-        for (last = X->nb - 1; last > l && !BIT(X->loops + l * nw, last); last--) {}
-        if (last > b && !BIT(X->loops + l * nw, b)) return 0;
-    }
+    for (i = 0; i < X->nhead && (l = X->head[i]) < b; i++) if (X->last[l] > b && !BIT(X->loops + l * nw, b)) return 0; /* a loop around b that it is no part of: who knows */
     for (i = b + 1; i <= s; i++) if (!X->b[i].dead && (!X->b[i].div || !x_alone(X, b, i))) return 0;
     return 1;
 }
 
 static void x_shapes(X64 *X) {
-    int i, j, more, again;
+    int i, j, more, again, nw = (X->nb + 31) / 32, nregion = 0, *part;
+    uint32_t *region;
     for (i = 0; i < X->nv; i++) { X->v[i].web = i; if (X->v[i].undef) X->v[i].sh = SH_U; }
     for (i = 0; i < X->nphi; i++) if (!X->v[X->phi[i].val].repl && X->v[X->phi[i].val].live) for (j = 0; j < X->b[X->phi[i].blk].npred; j++) X->v[x_webof(X, X->phi[i].arg[j])].web = x_webof(X, X->phi[i].val);
     x_numbers(X);
@@ -531,16 +535,23 @@ static void x_shapes(X64 *X) {
         again |= x_shared(X);
     } while (again);
     for (i = 0; i < X->nv; i++) if (X->v[i].sh == SH_TOP) X->v[i].sh = SH_U;
+    part = x_alloc(X, (size_t)X->nb * sizeof(int)); /* where lanes part, and the blocks from there to where they meet */
+    for (i = 0; i < X->nb; i++) if (X->b[i].varies) part[nregion++] = i;
+    region = x_alloc(X, (size_t)(nregion + 1) * (size_t)nw * 4);
+    for (i = 0; i < nregion; i++) {
+        uint32_t *in = region + i * nw;
+        int k, a = part[i], j2 = x_meet(X, a);
+        for (k = 0; k < X->b[a].nsucc; k++) if (X->b[a].succ[k] != j2) SETBIT(in, X->b[a].succ[k]);
+        for (more = 1; more; ) { more = 0; for (j = 0; j < X->nb; j++) if (BIT(in, j)) for (k = 0; k < X->b[j].nsucc; k++) { int s = X->b[j].succ[k]; if (s != j2 && !BIT(in, s)) { SETBIT(in, s); more |= s < j; } } }
+    }
     for (i = 0; i < X->nb; i++) if (!X->b[i].dead && (X->b[i].div || X->b[i].varies)) { /* which block is next */
-        int nw = (X->nb + 31) / 32, a, best = X->nb;
-        for (a = 0; a < X->nb; a++) if (X->b[a].varies) {
-            uint32_t *in = x_alloc(X, (size_t)nw * 4);
-            int k, j2 = x_meet(X, a);
-            for (k = 0; k < X->b[a].nsucc; k++) if (X->b[a].succ[k] != j2) SETBIT(in, X->b[a].succ[k]);
-            for (more = 1; more; ) { more = 0; for (j = 0; j < X->nb; j++) if (BIT(in, j)) for (k = 0; k < X->b[j].nsucc; k++) { int s = X->b[j].succ[k]; if (s != j2 && !BIT(in, s)) { SETBIT(in, s); more = 1; } } }
-            if (a != i && !BIT(in, i)) continue;
-            SETBIT(in, j2);
-            for (j = i + 1; j < best; j++) if (BIT(in, j)) { best = j; break; }
+        int a, best = X->nb;
+        for (a = 0; a < nregion; a++) {
+            const uint32_t *in = region + a * nw;
+            int j2 = x_meet(X, part[a]);
+            if (part[a] != i && !BIT(in, i)) continue;
+            if (j2 > i && j2 < best) best = j2;
+            for (j = i + 1; j < best; j++) if (BIT(in, j)) { best = j; break; } else if (!(j & 31) && !in[j >> 5]) j += 31;
         }
         if (best == X->nb) x_lost(X, "no way on");
         X->b[i].nxt = best;

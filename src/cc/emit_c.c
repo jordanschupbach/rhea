@@ -94,6 +94,13 @@ static void ec_ins(CC *C, Buf *b, Ins *i, int barrier) {
         static const char *const f[] = {"add", "sub", "", "", "", "", "and", "or", "xor"};
         const char *m = ty[i->mt];
         int minmax = i->sub == AT_MIN || i->sub == AT_MAX;
+        if (i->mt >= F32) { /* until nobody has changed it in between */
+            const char *u = ty[i->mt == F32 ? U32 : U64], *is = i->mt == F32 ? "bf" : "bd", *as = i->mt == F32 ? "fb" : "db";
+            buf_f(b, "{ %s *p = (%s *)r%d, o = *(volatile %s *)p; %s e, n, v = r%d; do { e = %s(o); n = ", u, u, i->a, u, m, i->b, is);
+            if (minmax) buf_f(b, "v %s e || e != e ? v : e", i->sub == AT_MIN ? "<" : ">"); else buf_f(b, "e + v");
+            buf_f(b, "; } while (!__atomic_compare_exchange_n(p, &o, (%s)%s(n), 0, 5, 5)); r%d = e; }\n", u, as, i->d);
+            break;
+        }
         if (i->as == RH_LOCAL) { /* the work-items of a group take turns on one thread */
             buf_f(b, "{ %s *p = (%s *)r%d, o = *p, v = (%s)r%d; ", m, m, i->a, m, i->b);
             if (i->sub == AT_CAS) buf_f(b, "if (o == v) *p = (%s)r%d;", m, i->c);

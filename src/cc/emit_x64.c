@@ -472,6 +472,7 @@ static int x_pair(X64 *X, int i) { /* the second half; -1: there is none */
     Ins *p = &X->ins[i], *q;
     int j, a = X->maddr[i], sz = ir_size(p->mt), h = X->v[a].sh == SH_S && X->v[a].k == 2 * sz;
     XWeb *w = x_web(X, a);
+    if (X->v[a].k == sz && (w->sh == SH_S || X->v[a].g)) return -1; /* lanes that are one element apart: v[i] and v[i + 1] are no pairs, but two reads of a vector */
     if (sz < 4 || (X->v[a].slot && !X->badslot[X->v[a].slot]) || w->sh == SH_U) return -1;
     if (sz == 8 && (!h || w->sh != SH_S || !X->full || X->b[X->cur].div)) return -1;
     for (j = i + 1; j < X->b[X->cur].to && (x_skip(X, j) || (X->d[j] && x_web(X, X->d[j])->konst)); j++) {}
@@ -959,6 +960,19 @@ static void x_atomic(X64 *X, int i) {
         g_rm(X, 1, 0x8b, RCX, RBP, FR_A + 8 * j);
         g_rm(X, w, 0x8b, RDX, RBP, (p->sub == AT_CAS ? FR_C : FR_B) + sz * j);
 #define LOCK() do { if (lock) xb(X, 0xf0); } while (0)
+        if (p->mt >= F32) { /* eax: what is there, and 0: the same; 2: our number; 1: the result */
+            int again = x_label(X), pp = w ? PF2 : PF3, op = p->sub == AT_ADD ? 0x58 : p->sub == AT_MIN ? 0x5d : 0x5f;
+            vex(X, 1, P66, w, 0, 0x6e, 2, 0, m_z(RDX), -1);
+            g_rm(X, w, 0x8b, RAX, RCX, 0);
+            x_here(X, again);
+            vex(X, 1, P66, w, 0, 0x6e, 0, 0, m_z(RAX), -1);
+            vex(X, 1, pp, 0, 0, op, 1, 2, m_z(0), -1);
+            if (op != 0x58) { vex(X, 1, pp, 0, 0, 0xc2, 0, 0, m_z(0), 3); vex(X, 3, P66, 0, 0, 0x4a | w, 1, 1, m_z(2), 0); } /* ours if the other one is not a number */
+            vex(X, 1, P66, w, 0, 0x7e, 1, 0, m_z(RDX), -1);
+            LOCK(); g_rm(X, w, 0x1b1, RDX, RCX, 0);
+            x_jcc(X, CC_NE, again);
+            old = RAX;
+        } else
         switch (p->sub) {
         case AT_SUB: g_enc(X, w, 0xf7, 0, RDX); xb(X, 0xd8 | RDX); /* fall through */
         case AT_ADD: LOCK(); g_rm(X, w, 0x1c1, RDX, RCX, 0); break;
@@ -1115,7 +1129,7 @@ static void x_ins(X64 *X, int i) {
         if (!X->badslot[p->u.i + 1]) g_shi(X, 1, 5, r, X->avx2 ? 3 : 4); /* the lanes lie side by side: times XL it is the true address, also after more was added */
         g_put(X, d, r); return;
     case I_LOCAL: g_rm(X, 1, 0x8b, RAX, RBP, FR_W); g_rm(X, 1, 0x8b, RAX, RAX, 136); g_ri(X, 1, 0, RAX, p->u.i); g_put(X, d, RAX); return;
-    case I_GLOBAL: g_imm(X, 1, RAX, (int64_t)(X->globals + (uint64_t)X->C->glob[p->u.i].at)); g_put(X, d, RAX); return;
+    case I_GLOBAL: { uint64_t v = X->globals + (uint64_t)X->C->glob[p->u.i].at; g_enc(X, 1, 0xb8 | RAX, 0, RAX); XGROW(X->at, X->nat, X->cat); X->at[X->nat++] = (int)X->code.n; buf_put(&X->code, (char *)&v, 8); g_put(X, d, RAX); return; } /* all eight bytes: the code can be moved */
     case I_ARG: g_rm(X, 1, 0x8b, RCX, RBP, FR_ARGS); x_uload(X, i, p->mt, RCX, p->u.i); return;
     case I_CTX:
         g_rm(X, 1, 0x8b, RCX, RBP, FR_W);
@@ -1219,7 +1233,7 @@ static void x_end(X64 *X, int b) { /* of a block */
 static void x_code(X64 *X) {
     static const uint8_t keep[] = {RBX, RBP, 12, 13, 14, 15};
     int i, b, start, nbar = 0;
-    X->code.n = 0;
+    X->code.n = 0; X->nat = 0;
     for (i = 0; i < X->n; i++) nbar += X->ins[i].op == I_BARRIER;
     X->taken = x_alloc(X, (size_t)X->n + 1);
     X->resume = x_alloc(X, (size_t)(nbar + 2) * sizeof(int));
@@ -1284,6 +1298,8 @@ static int x_emit(rh_Module *m, int kernel, int lanes, int full, int avx2, uint6
         { int i, j; for (i = 0; i < X->n; i++) if (x_effect(&X->ins[i])) { if (X->u[3 * i] || X->u[3 * i + 1]) for (j = 0; j < 3; j++) x_live(X, X->u[3 * i + j]); } }
         x_shapes(X); x_webs(X); x_registers(X); x_frame(X); x_code(X);
         out->code = X->code.p; out->n = X->code.n; out->frame = (size_t)X->frame; out->barriers = X->nbar;
+        if (X->nat && (out->at = malloc((size_t)X->nat * sizeof(int))) != NULL) { memcpy(out->at, X->at, (size_t)X->nat * sizeof(int)); out->nat = X->nat; }
+        if (X->nat && !out->at) { free(out->code); out->code = NULL; out->why = "no memory"; bad = 1; }
     } else { out->why = X->why; free(X->code.p); }
     again = X->irregular;
     free(X->pool.p);

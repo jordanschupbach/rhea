@@ -37,9 +37,12 @@
 enum { IMG_W2 = 16384, IMG_W3 = 2048, IMG_N = 2048 };
 #define IMG_BUFFER(d) ((d)->maxalloc / 16 < (cl_ulong)1 << 27 ? (size_t)((d)->maxalloc / 16) : (size_t)1 << 27)
 
-typedef struct { char *p; size_t n, cap; } Text;
+typedef struct { char *p; size_t n, cap; int bad; } Text; /* bad: there was no memory for a part, see put */
+typedef struct { char *data; size_t n, *at, nat; } Consts; /* program-scope constants for address 0, and where they contain addresses */
 
 typedef struct NativeProgram NativeProgram; /* defined by each device */
+typedef struct { int grown; Consts consts; } NativeHead; /* its beginning. grown: it has more than what was stored; consts: only if the code needs them beside it */
+struct In;
 typedef struct Launch Launch;
 enum { RUNS = 64 }; /* at most so many launches at a time */
 
@@ -58,6 +61,9 @@ typedef struct {
     size_t (*maxgroup)(cl_device_id d, NativeProgram *p, int kernel); /* largest work-group for a kernel */
     int (*shared)(cl_device_id d, size_t n, uint64_t *addr); /* memory that the program can use at the same address; may be NULL */
     int (*quick)(Launch *l); /* may any thread run it, on the stack that it has? NULL: no */
+    /* for store.c: writes a built program, and makes one from that */
+    void (*keep)(cl_device_id d, NativeProgram *p, Text *t);
+    int (*load)(cl_device_id d, rh_Module *m, struct In *in, NativeProgram **out);
 } DevOps;
 
 struct _cl_platform_id { cl_icd_dispatch *dispatch; };
@@ -69,6 +75,7 @@ struct _cl_device_id {
     const DevOps *ops;
     cl_device_type type;
     char name[256], vendor[64], driver[64];
+    unsigned char build[64];    /* more that has an influence on the code, see store_name */
     cl_uint vendor_id, units, mhz;
     size_t maxgroup, maxitem[3];
     cl_ulong memsize, maxalloc, localsize, cachesize;
@@ -84,6 +91,7 @@ struct _cl_device_id {
     int single;                 /* for tests: only code for one work-item */
     cl_uint wave;               /* work-items that run in step */
     int subgroups;              /* programs can use them as sub-groups; otherwise these are whole work-groups */
+    int flatom;                 /* see rh_Options */
     void *priv;
 };
 
@@ -148,6 +156,7 @@ typedef struct {
     rh_Module *mod;
     NativeProgram *native;
     cl_mem vars;                /* the program-scope variables, once a kernel was started */
+    char name[33];              /* in the store, or empty */
 } Build;
 
 struct _cl_program {
@@ -230,6 +239,7 @@ struct _cl_command_queue {
     int stop;
     int late;                   /* the running command is complete, and its events are being put away */
     int counted;                /* in ending */
+    cl_int failed;              /* what went wrong in a command since clFinish */
     cl_ulong since;             /* when a command came to the empty queue */
     pthread_t thread;
 };

@@ -40,6 +40,10 @@ a SPIR-V module as OpenCL C.
 - Not supported, and reported so: pipes, the generic address space, queues on the device,
   work-groups of unequal sizes, fine-grained shared virtual memory.
 - GPUs without `double` work, without `cl_khr_fp64`.
+- An extension of its own, `cl_rhea_derivatives`: `rhea_dual(x, dx, k)` gives a `float` or `double`, scalar or vector, the derivative `dx` in
+  direction `k` (a constant from 0 to 63), and `rhea_part(y, k)` is the derivative of a result. Derivatives follow private variables through loops,
+  branches, functions and arrays; what is read from other memory has none. With many directions and few results, code without loops is done
+  backwards, for about twice the cost of the code alone. See `src/cc/dual.c`, and `src/cc/rules.cl` for the math functions.
 
 ## How it works
 
@@ -69,7 +73,12 @@ a SPIR-V module as OpenCL C.
 | `RHEA_SIMD` | `avx2`: no AVX-512; `1`: one work-item after the other; `0`: as on CPUs without AVX2, where kernels go through the C compiler |
 | `RHEA_SOFT_MATH=1` | rhea's own math functions on the CPU, as on GPUs |
 | `RHEA_NO_DOUBLE=1` | treat every device as one without `double` |
-| `RHEA_DEBUG=1` | print errors of the GPU drivers, and why a GPU cannot be used |
+| `RHEA_CACHE=0` | do not keep finished kernels on the disk, nor look for them there |
+| `RHEA_CACHE_DIR=DIR` | where they are kept; otherwise `$XDG_CACHE_HOME/rhea` or `~/.cache/rhea` |
+| `RHEA_CACHE_MB=N` | how much of them, 512 without this; those that were not used for the longest time go first |
+| `RHEA_PART_MS=N` | on GPUs through Vulkan, divide launches that may take longer than this into parts, 1000 without it: drivers give up after some seconds |
+| `RHEA_DUAL` | `forward` or `back`: always take derivatives this way, if possible; for tests |
+| `RHEA_DEBUG=1` | print errors of the GPU drivers, and why a GPU cannot be used; also which programs come from the cache |
 | `RHEA_DUMP=DIR` | write the SPIR-V of every kernel to this directory |
 
 For the C and C++ compiler: `RHEA_INCLUDE_PATH`, `RHEA_CXX_INCLUDE_PATH`, `RHEA_LIBRARY_PATH`

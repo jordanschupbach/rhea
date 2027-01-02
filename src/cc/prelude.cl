@@ -1012,10 +1012,9 @@ double __rh_erfc_f64(double x) {
     }
     return x > 0 ? __rh_erfcx(a) : 2.0 - __rh_erfcx(a);
 }
-/* ---- float only ----
-   for GPUs without double; the constants are Chebyshev fits */
+/* ---- of float, without double: on most GPUs that is many times as fast ----
+   the constants are Chebyshev fits */
 
-#ifdef NO_DOUBLE
 __constant float __rh_erf_c[8] = {1.128379167e+00f, -3.761263848e-01f, 1.128378262e-01f, -2.686543831e-02f, 5.221053413e-03f, -8.484396551e-04f, 1.126825389e-04f, -9.673590811e-06f};
 __constant float __rh_erfc_c[12] = {6.265040291e-01f, -6.781055300e-02f, -2.378114678e-02f, 6.482257468e-02f, -5.963684499e-02f, 3.415411777e-02f, -1.188509539e-02f, 1.263699787e-03f, 9.434414500e-04f, -3.852598682e-04f, -5.021174831e-05f, 5.192743089e-05f};
 __constant float __rh_gam_c[13] = {9.999999998e-01f, -5.772155984e-01f, 9.890521181e-01f, -9.073895576e-01f, 9.806417430e-01f, -9.740218555e-01f, 9.547031353e-01f, -8.673792683e-01f, 6.871419475e-01f, -4.353099711e-01f, 1.995653119e-01f, -5.749988317e-02f, 7.711878457e-03f};
@@ -1050,7 +1049,7 @@ float __rh_tgamma_f32(float x) { /* gamma of a number from 1 to 2, times or divi
         h = __rh_polyf(y - 1.0f, __rh_gam_c, 13);
         return fma(h, p, h * l) * 0x1p10f;
     }
-    if (x < -30.0f) p = s = 0x1p-40f;
+    if (x < -30.0f) p = s = 0x1p-64f;
     while (y < 1.0f) { h = p * y; l = l * y + fma(p, y, -h); p = h; y += 1.0f; }
     return __rh_polyf(y - 1.0f, __rh_gam_c, 13) / (p + l) * s;
 }
@@ -1076,6 +1075,7 @@ float __rh_lgamma_r_f32(float x, int *s) {
     return 1.14472989f - log(a * t) - __rh_lgampos(a);
 }
 float __rh_lgamma_f32(float x) { int s; return __rh_lgamma_r_f32(x, &s); }
+#ifdef NO_DOUBLE
 /* the bits of the double, for printf */
 #define Y(N) ulong##N __rh_widen_f32_##N(float##N x) { \
     uint##N u = as_uint##N(x), e = u >> 23 & 255; ulong##N r = convert_ulong##N(u & 0x7fffffff) << 29; \
@@ -1087,9 +1087,6 @@ ulong __rh_widen_f32_1(float x) {
 }
 Y(2) Y(3) Y(4) Y(8) Y(16)
 #undef Y
-#else
-float __rh_erf_f32(float x) { return (float)__rh_erf_f64((double)x); }
-float __rh_erfc_f32(float x) { return (float)__rh_erfc_f64((double)x); }
 #endif
 
 /* the gamma function, after Lanczos with the coefficients of Boost and musl */
@@ -1137,11 +1134,6 @@ double __rh_lgamma_r_f64(double x, int *p) {
     return r;
 }
 double __rh_lgamma_f64(double x) { int s; return __rh_lgamma_r_f64(x, &s); }
-#ifndef NO_DOUBLE
-float __rh_tgamma_f32(float x) { return (float)__rh_tgamma_f64((double)x); }
-float __rh_lgamma_r_f32(float x, int *p) { return (float)__rh_lgamma_r_f64((double)x, p); }
-float __rh_lgamma_f32(float x) { int s; return (float)__rh_lgamma_r_f64((double)x, &s); }
-#endif
 
 #undef ALLINT
 #undef STEP

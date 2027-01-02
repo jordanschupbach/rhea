@@ -2,6 +2,7 @@
 #include "cl_impl.h"
 #include "platform.c"
 #include "mem.c"
+#include "store.c"
 #include "program.c"
 #include "kernel.c"
 #include "printf.c"

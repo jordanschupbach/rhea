@@ -14,7 +14,7 @@ enum { /* the operations we use, numbered as in the SPIR-V specification */
     Sp_BitwiseOr, Sp_BitwiseXor, Sp_BitwiseAnd, Sp_Not, Sp_BitCount = 205, Sp_ControlBarrier = 224, Sp_MemoryBarrier, Sp_AtomicExchange = 229, Sp_AtomicCompareExchange,
     Sp_AtomicIAdd = 234, Sp_AtomicISub, Sp_AtomicSMin, Sp_AtomicUMin, Sp_AtomicSMax, Sp_AtomicUMax, Sp_AtomicAnd, Sp_AtomicOr, Sp_AtomicXor, Sp_LoopMerge = 246,
     Sp_SelectionMerge, Sp_Label, Sp_Branch, Sp_BranchConditional, Sp_Return = 253, Sp_Unreachable = 255, Sp_ExecutionModeId = 331, Sp_GroupNonUniformElect = 333, Sp_GroupNonUniformShuffle = 345, Sp_GroupNonUniformIAdd = 349, Sp_GroupNonUniformFAdd, Sp_GroupNonUniformSMin = 353, Sp_GroupNonUniformUMin, Sp_GroupNonUniformFMin, Sp_GroupNonUniformSMax, Sp_GroupNonUniformUMax, Sp_GroupNonUniformFMax,
-    Sp_FmaKHR = 4427
+    Sp_FmaKHR = 4427, Sp_AtomicFMin = 5614, Sp_AtomicFMax, Sp_AtomicFAdd = 6035
 };
 enum { SC_INPUT = 1, SC_WORKGROUP = 4, SC_FUNCTION = 7, SC_PUSH = 9, SC_PHYSICAL = 5349 };                   /* storage classes */
 enum { GL_ROUNDEVEN = 2, GL_TRUNC, GL_FABS, GL_FLOOR = 8, GL_CEIL, GL_SIN = 13, GL_COS, GL_EXP2 = 29, GL_LOG2, GL_SQRT, GL_INVERSESQRT, GL_FMA = 50, GL_UMIN = 38, GL_FINDUMSB = 75, GL_NMIN = 79, GL_NMAX };
@@ -44,7 +44,7 @@ typedef struct {
     uint32_t main, ext, push, lid, wgid, esc, local[4], face[12]; int nface;
     int size_at[3], local_at[4];
     uint32_t f32, f64;                    /* the types, if used */
-    int small, atomic64, fma, argpush, dead, waves, shuffles;
+    int small, atomic64, flatom, fma, argpush, dead, waves, shuffles;
     uint32_t wave[4];                     /* the size, number, .. of sub-groups */
     BB *b; int nb, *order, nreach, bad;
     Loop *loop;
@@ -306,7 +306,16 @@ static void sp_store(Spv *S, Ins *i) {
 static void sp_atomic(Spv *S, Ins *i) {
     static const uint8_t op[] = {Sp_AtomicIAdd, Sp_AtomicISub, Sp_AtomicExchange, Sp_AtomicCompareExchange, Sp_AtomicSMin, Sp_AtomicSMax, Sp_AtomicAnd, Sp_AtomicOr, Sp_AtomicXor};
     int o = op[i->sub], sz = ir_size(i->mt);
-    uint32_t p = sp_pointer(S, i->as, i->mt, i->a, 0), b = sp_use(S, i->b), t = sp_int(S, sz), scope = sp_u32(S, i->as == RH_LOCAL ? 2 : 5), id, none = sp_u32(S, 0);
+    uint32_t p, b, t = sp_int(S, sz), scope = sp_u32(S, i->as == RH_LOCAL ? 2 : 5), id, none = sp_u32(S, 0);
+    if (i->mt >= F32) { /* only in global memory, see gen.c */
+        t = sp_type(S, i->mt); b = sp_use(S, i->b);
+        p = sp_v(S, Sp_ConvertUToPtr, sp_ptr(S, SC_PHYSICAL, t), 1, sp_use(S, i->a), 0, 0);
+        S->flatom |= i->sub == AT_ADD ? (sz == 4 ? RH_FA_ADD32 : RH_FA_ADD64) : sz == 4 ? RH_FA_MINMAX32 : RH_FA_MINMAX64;
+        id = S->next++; sw_op(&S->body, i->sub == AT_ADD ? Sp_AtomicFAdd : i->sub == AT_MIN ? Sp_AtomicFMin : Sp_AtomicFMax, 6, t, id, p, scope, none, b);
+        sp_set(S, i->d, id);
+        return;
+    }
+    p = sp_pointer(S, i->as, i->mt, i->a, 0); b = sp_use(S, i->b);
     if ((i->sub == AT_MIN || i->sub == AT_MAX) && !isneg(i->mt)) o++;
     if (sz == 8) S->atomic64 = 1;
     if (i->sub == AT_CAS) {
@@ -930,6 +939,13 @@ size_t rh_globals(rh_Module *m, void *out, uint64_t base) {
     }
     return (size_t)n;
 }
+int rh_globals_at(rh_Module *m, size_t *out) {
+    CC *C = m->priv;
+    int i, j, n = 0;
+    glob_place(C);
+    for (i = 0; i < C->nglob; i++) if (C->glob[i].used) for (j = 0; j < C->glob[i].nrel; j++, n++) if (out) out[n] = (size_t)(C->glob[i].at + C->glob[i].rel[j].off);
+    return n;
+}
 
 int rh_emit_spirv(rh_Module *m, int kernel, const rh_SpvTarget *t, rh_Spirv *out) {
     CC *C = m->priv;
@@ -970,6 +986,7 @@ int rh_emit_spirv(rh_Module *m, int kernel, const rh_SpvTarget *t, rh_Spirv *out
 #define CAP(on, c) if (on) sw_op(&w, Sp_Capability, 1, c)
     CAP(1, 1); CAP(1, 11); CAP(1, 5345); CAP(1, 5347);            /* shader, 64 bit integers, Vulkan memory model, physical addresses */
     CAP(S->f64, 10); CAP(S->atomic64, 12);
+    CAP(S->flatom & RH_FA_ADD32, 6033); CAP(S->flatom & RH_FA_ADD64, 6034); CAP(S->flatom & RH_FA_MINMAX32, 5612); CAP(S->flatom & RH_FA_MINMAX64, 5613);
     CAP(S->small, 22); CAP(S->small, 39); CAP(S->small, 4433); CAP(S->small, 4448); /* integers of 16 and 8 bits, also in buffers */
     i = S->local[0] || S->local[1] || S->local[2] || S->local[3];
     CAP(i, 4428); CAP(S->local[0], 4429); CAP(S->local[1], 4430); /* __local memory seen as different types */
@@ -979,6 +996,8 @@ int rh_emit_spirv(rh_Module *m, int kernel, const rh_SpvTarget *t, rh_Spirv *out
     if (i) sw_str(&w, Sp_Extension, 0, "SPV_KHR_workgroup_memory_explicit_layout");
     if (t->strict && (S->f32 || S->f64)) sw_str(&w, Sp_Extension, 0, "SPV_KHR_float_controls2");
     if (S->fma) sw_str(&w, Sp_Extension, 0, "SPV_KHR_fma");
+    if (S->flatom & (RH_FA_ADD32 | RH_FA_ADD64)) sw_str(&w, Sp_Extension, 0, "SPV_EXT_shader_atomic_float_add");
+    if (S->flatom & (RH_FA_MINMAX32 | RH_FA_MINMAX64)) sw_str(&w, Sp_Extension, 0, "SPV_EXT_shader_atomic_float_min_max");
     sw_str(&w, Sp_ExtInstImport, S->ext, "GLSL.std.450");
     sw_op(&w, Sp_MemoryModel, 2, 5348, 3);
     sw(&w, (uint32_t)(5 + S->nface) << 16 | Sp_EntryPoint);

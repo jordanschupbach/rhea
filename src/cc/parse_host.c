@@ -659,7 +659,8 @@ static Sym *ph_function(CC *C, Tok *name, Type *ty, int st, const Attr *a, int m
     if (s->ty->variadic == 2 && !s->body) s->ty = ty;
     if (st & ST_STATIC) s->isstatic = 1;
     if (st & ST_INLINE) s->isinline = 1;
-    if ((!(st & ST_INLINE) || st & ST_EXTERN) && !a->gnuinline) s->external = 1;
+    if (a->gnuinline) { s->gnuinline = 1; s->external = 0; } /* also after a plain declaration */
+    if ((!(st & ST_INLINE) || st & ST_EXTERN) && !s->gnuinline) s->external = 1;
     ph_attrs(s, a);
     return s;
 }

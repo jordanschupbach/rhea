@@ -29,6 +29,7 @@ static void start(void) {
     const char *want = getenv("RHEA_DEVICES");
     cl_int e;
     setvbuf(stdout, NULL, _IOLBF, 0);
+    setenv("RHEA_CACHE", "0", 0); /* tests are for the compiler, not for what it once made; store.c is for that */
     MUST(clGetPlatformIDs(1, &P, NULL));
     e = clGetDeviceIDs(P, want && !strcmp(want, "gpu") ? CL_DEVICE_TYPE_GPU : CL_DEVICE_TYPE_ALL, 1, &D, NULL);
     if (e == CL_DEVICE_NOT_FOUND) { puts("skipped: there is no such device"); exit(77); }

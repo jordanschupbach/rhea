@@ -419,6 +419,10 @@ static int g_conv(CC *C, int r, int from, int to) { /* kinds of types, as a cast
 }
 
 static int g_inline(CC *C, Tok *t, Sym *fn, const LV *arg, LV *res);
+static int du_on(CC *C);
+static void du_mark(CC *C, int what, int ty, int d, int a, int b);
+static void du_rules(CC *C, Tok *t, const char *name, int which, int kind, int r, const int *arg, const int *istype, int narg, int first);
+static void du_kernel(CC *C, Func *f);
 
 static int g_scalarcall(CC *C, Tok *t, Sym *fn, int a, int b, int c) { /* a function of the prelude */
     LV v[3], res;
@@ -428,7 +432,13 @@ static int g_scalarcall(CC *C, Tok *t, Sym *fn, int a, int b, int c) { /* a func
     return g_inline(C, t, fn, v, &res);
 }
 
-static int g_doubletohalf(CC *C, int a) { return g_h2f(C, g_scalarcall(C, NULL, bi_prelude(C, "f2h", DOUBLE, 0), a, g_int(C, I32, RND_RTE), 0)); }
+static int g_doubletohalf(CC *C, int a) {
+    int on = du_on(C), r;
+    if (on) { du_mark(C, DU_OFF, 0, 0, 0, 0); C->nodual++; }
+    r = g_h2f(C, g_scalarcall(C, NULL, bi_prelude(C, "f2h", DOUBLE, 0), a, g_int(C, I32, RND_RTE), 0));
+    if (on) { int one; C->nodual--; one = g_flo(C, F64, 1); du_mark(C, DU_ON, 0, 0, 0, 0); du_mark(C, DU_CHAIN, F32, r, a, one); du_mark(C, DU_DONE, F32, r, 0, 0); }
+    return r;
+}
 
 static int64_t kindmin(int k) { return ty_isuns(k) ? 0 : k == CHAR ? -128 : k == SHORT ? -32768 : k == INT ? INT32_MIN : INT64_MIN; }
 static int64_t kindmax(int k) { static const int64_t m[] = {0, 1, 127, 255, 32767, 65535, INT32_MAX, UINT32_MAX, INT64_MAX, -1}; return m[k]; }
@@ -471,6 +481,14 @@ static int g_convert(CC *C, Tok *tok, int r, int from, int to, int sat, int rnd)
 static int g_bin1(CC *C, int op, int kind, int a, int b) { /* one lane; kind is that of the operands */
     int t = ir_optype(kind);
     if (ISCMP(op)) return g_cmp(C, op, t, a, b);
+    if (op == O_DIV && t >= F32 && du_on(C)) {
+        static const int both[2] = {1, 1};
+        int v[2], r;
+        v[0] = a; v[1] = b;
+        du_mark(C, DU_OFF, 0, 0, 0, 0); C->nodual++; r = g_bin1(C, op, kind, a, b); C->nodual--; du_mark(C, DU_ON, 0, 0, 0, 0);
+        du_rules(C, NULL, "div", 'd', kind, r, v, both, 2, r);
+        return r;
+    }
     if (op == O_DIV && t >= F32 && C->o->weak_div) return g_scalarcall(C, NULL, bi_prelude(C, "div", kind, 0), a, b, 0);
     return g_ext(C, ir_type(kind), g_op(C, op, t, a, b));
 }
@@ -756,6 +774,8 @@ static int g_atomic(CC *C, int op, int mt, int as, int a, int b, int c) {
     return d;
 }
 
+static int g_wave(CC *C, int w, int mt, int a) { int d = g_regs(C, mt, 1); Ins *i = g_ins(C, I_WAVE, ir_class(mt), d, a, 0, 0); i->mt = (uint8_t)mt; i->sub = (uint8_t)w; return d; }
+
 static int g_printf(CC *C, Node *n) { /* a record in the buffer: size in words, format, then 8 bytes for each number */
     int v[256], nv = 0, i, end = g_label(C), res = g_regs(C, I32, 1), buf, off, fits, at;
     Node *a;
@@ -803,7 +823,7 @@ static int g_builtin(CC *C, Node *n) {
     int i, r, lanes, k, x, y, z;
     switch (n->sub) {
     case B_ELEM: {
-        int arg[4], nargs = 0, step[4];
+        int arg[4], nargs = 0, step[4], on = du_on(C) && n->label >= HALF;
         Node *p, *an[4];
         lanes = a ? g_n(a->ty) : 1;
         for (p = a; p; p = p->next) { an[nargs] = p; step[nargs] = p->ty->kind == VEC; arg[nargs++] = gx(C, p); }
@@ -812,6 +832,7 @@ static int g_builtin(CC *C, Node *n) {
         for (i = 0; i < lanes; i++) {
             LV v[4];
             int j;
+            if (on) { du_mark(C, DU_OFF, 0, 0, 0, 0); C->nodual++; }
             if (n->i < 0) x = g_bitop(C, n, arg[0] + i, nargs > 1 ? arg[1] + i : 0);
             else if (!n->sym) x = g_math(C, (int)n->i, ir_type(n->label), arg[0] + i, nargs > 1 ? arg[1] + i : 0, nargs > 2 ? arg[2] + i : 0);
             else {
@@ -824,18 +845,34 @@ static int g_builtin(CC *C, Node *n) {
                     if (an[j]->ty->kind == PTR) { out = j; tmp = lv_slot(C, ty_elem(an[j]->ty->base)); v[j].r = tmp.r; } /* a second result */
                 }
                 x = g_inline(C, n->tok, n->sym, v, NULL);
+                if (on) { C->nodual--; du_mark(C, DU_ON, 0, 0, 0, 0); on = 2; }
                 if (out >= 0) {
                     Type *e = ty_plain(C, ty_elem(an[out]->ty->base));
                     LV d = lv_mem(arg[out], an[out]->ty->base->as);
                     d.off = i * ty_size(C, n->tok, e);
-                    g_store(C, d, e, g_load(C, tmp, e));
+                    j = g_load(C, tmp, e);
+                    if (on) { int w[4], is[4], q; for (q = 0; q < nargs; q++) { w[q] = q == out ? j : arg[q] + (step[q] ? i : 0); is[q] = q != out && ty_elem(an[q]->ty)->kind == n->label; } if (ty_elem(n->ty)->kind >= HALF) du_rules(C, n->tok, n->tok->id->s, 'd', n->label, x, w, is, nargs, x); if (e->kind >= HALF) du_rules(C, n->tok, n->tok->id->s, 'e', n->label, j, w, is, nargs, x); on = 3; }
+                    g_store(C, d, e, j);
                 }
             }
+            if (on == 1) { C->nodual--; du_mark(C, DU_ON, 0, 0, 0, 0); }
+            if (on && on < 3 && ty_elem(n->ty)->kind >= HALF) {
+                int w[4], is[4], q;
+                for (q = 0; q < nargs; q++) { w[q] = arg[q] + (step[q] ? i : 0); is[q] = ty_elem(an[q]->ty)->kind == n->label; }
+                du_rules(C, n->tok, n->tok->id->s, 'd', n->label, x, w, is, nargs, x);
+            }
+            if (on) on = 1;
             if (n->post) { x = g_op(C, O_NEG, I32, x, 0); if (k == I64) x = g_cvt(C, I32, I64, x); }
             g_mov(C, k, r + i, x);
         }
         return r;
     }
+    case B_DUAL:
+        lanes = g_n(n->ty); k = g_t(n->ty);
+        x = gx(C, a); y = b ? gx(C, b) : 0;
+        r = g_regs(C, k, lanes);
+        for (i = 0; i < lanes; i++) { du_mark(C, n->i ? DU_PART : DU_SEED, k, r + i, x + i, y ? y + i : 0); C->f->ins[C->f->nins - 1].u.i = n->label; }
+        return r;
     case B_WI: {
         int isone = n->i == WI_GSIZE || n->i == WI_LSIZE || n->i == WI_NGROUPS;
         if (!a) return g_wi(C, (int)n->i, 0);
@@ -902,6 +939,50 @@ static int g_builtin(CC *C, Node *n) {
     }
     case B_ATOMIC2: {
         int mt = ir_type(a->ty->base->kind), as = a->ty->base->as, m = mt == F32 ? U32 : mt == F64 ? U64 : mt, cpu = C->o->target == RH_CPU, order = n->hi && !cpu, op = (int)n->i;
+        if (mt >= F32 && op != AT_XCHG && op < AT_AND) { /* on float numbers */
+            int add = op == AT_ADD || op == AT_SUB, loop, old, was, now;
+            x = gx(C, a); y = gx(C, b);
+            if (order) g_ins(C, I_FENCE, 0, 0, 0, 0, 0)->u.i = 3;
+            if (op == AT_SUB) { y = g_op(C, O_NEG, mt, y, 0); op = AT_ADD; }
+            if ((as == RH_GLOBAL || cpu) && C->o->flatom & (add ? mt == F32 ? RH_FA_ADD32 : RH_FA_ADD64 : mt == F32 ? RH_FA_MINMAX32 : RH_FA_MINMAX64)) r = g_atomic(C, op, mt, as, x, y, 0);
+            else { /* again and again, until nobody has changed it in between */
+                int fold = add ? W_ADD : op == AT_MIN ? W_MIN : W_MAX, done = g_label(C), out = g_label(C), again, wait, lead, total, before, first, others, next;
+#define JOINED(p, q) (add ? g_op(C, O_ADD, mt, p, q) : g_math(C, op == AT_MIN ? M_FMIN : M_FMAX, mt, p, q, 0))
+#define ATTEMPT(number) do { g_mov(C, m, was, old); now = JOINED(g_bits(C, mt, was), number); g_mov(C, m, old, g_atomic(C, AT_CAS, m, as, x, was, g_bits(C, m, now))); } while (0)
+                was = g_regs(C, m, 1); loop = g_label(C);
+                old = g_regs(C, m, 1); r = g_regs(C, mt, 1);
+                g_mov(C, m, old, g_load1(C, m, as, x, 0, 1));
+                g_place(C, loop);
+                ATTEMPT(y);
+                if (as != RH_GLOBAL || !(C->o->flatom & RH_FA_TOGETHER)) { g_br(C, g_cmp(C, O_NE, m, old, was), loop, 1); g_mov(C, mt, r, g_bits(C, mt, was)); }
+                else { /* those of a sub-group that failed at the same address bring their numbers together, and one of them goes on for all */
+                    C->waves = C->barrier = 1;
+                    g_br(C, g_cmp(C, O_EQ, m, old, was), done, 1);
+                    lead = g_wave(C, W_MIN, U64, x);
+                    others = g_cmp(C, O_NE, U64, x, lead); next = g_label(C);
+                    g_br(C, others, next, 1);
+                    total = g_wave(C, fold, mt, y); before = g_wave(C, fold + W_EXCLUSIVE, mt, y); first = g_wave(C, W_ELECT, I32, 0);
+                    again = g_label(C); wait = g_label(C);
+                    g_br(C, first, wait, 0);
+                    g_place(C, again);
+                    ATTEMPT(total);
+                    g_br(C, g_cmp(C, O_NE, m, old, was), again, 1);
+                    g_place(C, wait);
+                    was = g_wave(C, W_MAX, m, g_sel(C, m, first, was, g_int(C, ir_class(m), 0)));
+                    g_mov(C, mt, r, JOINED(g_bits(C, mt, was), before));
+                    g_place(C, next); /* all meet here, in the loop: what follows a loop is done by those of all its rounds together */
+                    g_br(C, others, loop, 1);
+                    g_jmp(C, out);
+                    g_place(C, done);
+                    g_mov(C, mt, r, g_bits(C, mt, old));
+                    g_place(C, out);
+                }
+#undef ATTEMPT
+#undef JOINED
+            }
+            if (order) g_ins(C, I_FENCE, 0, 0, 0, 0, 0)->u.i = 3;
+            return r;
+        }
         x = gx(C, a);
         y = b ? gx(C, b) : 0;
         z = c ? gx(C, c) : 0;
@@ -1387,6 +1468,7 @@ static void g_kernel(CC *C, Sym *fn) {
     g_place(C, C->retlab);
     g_ins(C, I_RET, 0, 0, 0, 0, 0);
     fn->busy = 0;
+    if (C->dual) du_kernel(C, f);
     K->argsize = ALIGN(off, 8);
     K->localsize = ALIGN(C->localsize, 16);
     K->barrier = C->barrier;

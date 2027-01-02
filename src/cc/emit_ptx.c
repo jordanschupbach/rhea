@@ -178,7 +178,7 @@ static void px_ins(Ptx *P, Ins *i) {
     case I_ATOM: {
         static const char *const f[] = {"add", "add", "exch", "cas", "min", "max", "and", "or", "xor"};
         int wide = ir_size(i->mt) == 8;
-        const char *y = i->sub == AT_ADD || i->sub == AT_SUB ? (wide ? "u64" : "u32") : i->sub == AT_MIN || i->sub == AT_MAX ? px_ty[i->mt] : px_bits(i->mt), *v = R(i->b);
+        const char *y = i->mt >= F32 ? px_ty[i->mt] : i->sub == AT_ADD || i->sub == AT_SUB ? (wide ? "u64" : "u32") : i->sub == AT_MIN || i->sub == AT_MAX ? px_ty[i->mt] : px_bits(i->mt), *v = R(i->b);
         if (i->sub == AT_SUB) { buf_f(b, "neg.%s %s, %s; ", wide ? "s64" : "s32", wide ? "%u0" : "%t0", v); v = wide ? "%u0" : "%t0"; }
         buf_f(b, "atom.%s.%s.%s %s, [%s], %s%s%s;", px_space(i->as), f[i->sub], y, R(i->d), R(i->a), v, i->sub == AT_CAS ? ", " : "", i->sub == AT_CAS ? R(i->c) : "");
         break;

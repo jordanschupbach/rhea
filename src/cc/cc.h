@@ -71,6 +71,8 @@ struct Ident {
     Sym *sym;            /* variable, function, typedef or enumerator */
     Type *tag;
     Sym *label;          /* a label of the block: __label__ */
+    int at[3];           /* of each kind: 1 + where it was bound last */
+    Sym *flabel, *ffn;   /* the label of function ffn with this name */
     int builtin;         /* index into builtins + 1 */
     char s[1];
 };
@@ -158,7 +160,7 @@ typedef struct {
 
 enum { SY_VAR, SY_FUNC, SY_TYPEDEF, SY_ENUM, SY_LABEL };
 struct Sym {
-    uint8_t kind, isglobal, isstatic, isextern, isparam, addrtaken, iskernel, busy, prelude, istls, hidden, weak, queued, isinline, external, defined, tentative, noinline, small, hasvla, hasalloca, start, end, isvla, knr;
+    uint8_t kind, isglobal, isstatic, isextern, isparam, addrtaken, iskernel, busy, prelude, istls, hidden, weak, queued, isinline, external, gnuinline, defined, tentative, noinline, small, hasvla, hasalloca, start, end, isvla, knr;
     int access;          /* parameters that are images: K_read_only and so on, or 0 */
     const char *asmname, *section, *alias;
     Ident *name;
@@ -222,8 +224,10 @@ enum { /* after O_NOT; d is the result, a b c the operands */
     I_ADDC, I_SUBC,                            /* 1 if a + b, a - b carry; c: a carry that is added, or 0 */
     I_ASM, I_IJMP, I_FADDR,                    /* imm: index of the Asm; to the address a of a label; the frame (0) or return address (1) */
     I_EDGE,                                    /* C++: the call before it may throw and continue at the label imm */
-    I_FRAME                                    /* address: imm bytes into the registers saved at the entry, or 1 << 20 and more into the arguments on the stack */
+    I_FRAME,  /* address: imm bytes into the registers saved at the entry, or 1 << 20 and more into the arguments on the stack */
+    I_DUAL                                     /* derivatives: sub: DU_..; only until dual.c is done */
 };
+enum { DU_SEED, DU_PART, DU_OFF, DU_ON, DU_RULE, DU_END, DU_CHAIN, DU_DONE, DU_NONE }; /* see dual.c */
 enum { CX_LID, CX_GROUP = 3, CX_LSIZE = 6, CX_NGROUPS = 9, CX_OFFSET = 12, CX_DIM = 15, CX_PRINTF };
 enum { W_ADD, W_MIN, W_MAX, W_INCLUSIVE = 3, W_EXCLUSIVE = 6 /* these two plus one of the first three */, W_CAST = 9, W_BARRIER, W_ELECT /* 1 for one of them */, W_SIZE, W_MOST, W_COUNT, W_ID, W_LID, W_ALL, W_ANY /* only in the syntax tree */ };
 enum { AT_ADD, AT_SUB, AT_XCHG, AT_CAS, AT_MIN, AT_MAX, AT_AND, AT_OR, AT_XOR, AT_NAND, AT_LOAD, AT_STORE, AT_CMPXCHG, AT_FENCE /* the last four only in the syntax tree */ };
@@ -293,7 +297,7 @@ enum { MATH(X) M_END };
 enum {
     B_NONE, B_ELEM,  /* works on every lane alone */
     B_GEOM, B_WI, B_BARRIER, B_FENCE, B_NAN, B_ANY, B_ALL, B_VLOAD, B_VSTORE, B_VLOADH, B_VSTOREH, B_ATOMIC, B_ATOMIC2, /* that of OpenCL C 2.0 */
-    B_COPY, B_SCOPY, B_WAIT, B_PREFETCH, B_PRINTF, B_IMAGE, B_GROUP, B_SUBGROUP, B_WAVE, B_SHUFFLE, B_SHUFFLE2, B_CONVERT, B_AS
+    B_COPY, B_SCOPY, B_WAIT, B_PREFETCH, B_PRINTF, B_IMAGE, B_GROUP, B_SUBGROUP, B_WAVE, B_SHUFFLE, B_SHUFFLE2, B_CONVERT, B_AS, B_DUAL
 };
 
 /* ---- the compiler ---- */
@@ -301,7 +305,7 @@ enum {
 typedef struct SavedMacro { struct SavedMacro *next; Ident *id; Macro *mac; } SavedMacro;
 
 typedef struct Chunk { struct Chunk *next; } Chunk;
-typedef struct Bind { int kind; Ident *id; void *old; } Bind; /* kind 0 symbol, 1 tag */
+typedef struct Bind { int kind; Ident *id; void *old; int oldat; } Bind; /* kind 0 symbol, 1 tag */
 
 struct CC {
     const rh_Options *o;
@@ -361,8 +365,10 @@ struct CC {
     struct Eh *eh, *brkeh, *conteh, *reteh; /* C++, gen_cxx.c: what to do at the end of blocks */
     int cxsrc; /* the file is C++ */
     struct Dwarf *dwarf; int debug; uint32_t loc; Tok *brace; /* debug: 1 lines, 2 variables too; loc: of what is being generated; brace: the end of the last block */
+    int dual, wantdual, nodual; /* the program takes derivatives, see dual.c; it does, but that was not known; while generating what has none to follow */
     int cond, cleancond, basevar; /* basevar: the constructor or destructor is that for base classes */
     Ins *cold; int ncold, ccold;
+    Ins *duin; void *dutape;            /* what dual.c is working on */
     int *word, nword, cword, cie[2];
 
     Func **fnv; int nfn, cfn;

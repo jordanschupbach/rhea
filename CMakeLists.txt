@@ -34,7 +34,7 @@ endif()
 
 # The built-in functions, as text in a header.
 set(gen ${CMAKE_BINARY_DIR}/gen)
-set(texts ${CMAKE_SOURCE_DIR}/src/cc/prelude.cl ${CMAKE_SOURCE_DIR}/src/cc/image.cl ${CMAKE_SOURCE_DIR}/src/cc/group.cl ${CMAKE_SOURCE_DIR}/src/cc/macros.cl ${CMAKE_SOURCE_DIR}/src/cc/host_lib.c)
+set(texts ${CMAKE_SOURCE_DIR}/src/cc/prelude.cl ${CMAKE_SOURCE_DIR}/src/cc/image.cl ${CMAKE_SOURCE_DIR}/src/cc/group.cl ${CMAKE_SOURCE_DIR}/src/cc/macros.cl ${CMAKE_SOURCE_DIR}/src/cc/rules.cl ${CMAKE_SOURCE_DIR}/src/cc/host_lib.c)
 add_custom_command(OUTPUT ${gen}/cl_text.h
   COMMAND ${CMAKE_COMMAND} -DOUT=${gen}/cl_text.h "-DFILES=${texts}" -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
   DEPENDS ${texts} cmake/embed.cmake VERBATIM)

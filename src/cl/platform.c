@@ -44,12 +44,12 @@ static void platform_init_(void) {
 static void platform_init(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, platform_init_); }
 
 #define EXTENSIONS "cl_khr_icd cl_khr_fp16 cl_khr_byte_addressable_store cl_khr_global_int32_base_atomics cl_khr_global_int32_extended_atomics "\
-    "cl_khr_local_int32_base_atomics cl_khr_local_int32_extended_atomics cl_khr_int64_base_atomics cl_khr_int64_extended_atomics cl_khr_il_program cl_khr_extended_versioning "\
-    "cl_khr_3d_image_writes cl_khr_depth_images cl_khr_image2d_from_buffer"
+    "cl_khr_local_int32_base_atomics cl_khr_local_int32_extended_atomics cl_khr_int64_base_atomics cl_khr_int64_extended_atomics cl_ext_float_atomics cl_khr_il_program cl_khr_extended_versioning "\
+    "cl_khr_3d_image_writes cl_khr_depth_images cl_khr_image2d_from_buffer cl_rhea_derivatives"
 static const char extensions[] = EXTENSIONS " cl_khr_fp64", extensions_nodouble[] = EXTENSIONS;
 static const char *const extnames[] = {"cl_khr_icd", "cl_khr_fp16", "cl_khr_byte_addressable_store", "cl_khr_global_int32_base_atomics", "cl_khr_global_int32_extended_atomics",
-    "cl_khr_local_int32_base_atomics", "cl_khr_local_int32_extended_atomics", "cl_khr_int64_base_atomics", "cl_khr_int64_extended_atomics", "cl_khr_il_program", "cl_khr_extended_versioning",
-    "cl_khr_3d_image_writes", "cl_khr_depth_images", "cl_khr_image2d_from_buffer", "cl_khr_fp64" /* the last one */ /* not cl_khr_subgroups: it asks for independent forward progress, the feature of 3.0 does not */};
+    "cl_khr_local_int32_base_atomics", "cl_khr_local_int32_extended_atomics", "cl_khr_int64_base_atomics", "cl_khr_int64_extended_atomics", "cl_ext_float_atomics", "cl_khr_il_program", "cl_khr_extended_versioning",
+    "cl_khr_3d_image_writes", "cl_khr_depth_images", "cl_khr_image2d_from_buffer", "cl_rhea_derivatives", "cl_khr_fp64" /* the last one */ /* not cl_khr_subgroups: it asks for independent forward progress, the feature of 3.0 does not */};
 #define NEXT (sizeof extnames / sizeof *extnames)
 
 static cl_int info_exts(cl_device_id d, size_t cap, void *out, size_t *ret) {
@@ -185,6 +185,9 @@ API(cl_int, clGetDeviceInfo, (cl_device_id d, cl_device_info what, size_t cap, v
             {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_images"}, {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_3d_image_writes"}, {CL_MAKE_VERSION(3, 0, 0), "__opencl_c_read_write_images"}};
         return d->nodouble ? info(v + 1, sizeof v - sizeof *v, cap, out, ret) : info(v, sizeof v, cap, out, ret);
     }
+    case CL_DEVICE_SINGLE_FP_ATOMIC_CAPABILITIES_EXT: INFO(cl_device_fp_atomic_capabilities_ext, 0x70007); /* all of it, if need be by trying again */
+    case CL_DEVICE_DOUBLE_FP_ATOMIC_CAPABILITIES_EXT: INFO(cl_device_fp_atomic_capabilities_ext, d->nodouble ? 0 : 0x70007);
+    case CL_DEVICE_HALF_FP_ATOMIC_CAPABILITIES_EXT: INFO(cl_device_fp_atomic_capabilities_ext, 0);
     case CL_DEVICE_EXTENSIONS: INFOS(d->nodouble ? extensions_nodouble : extensions);
     case CL_DEVICE_EXTENSIONS_WITH_VERSION: return info_exts(d, cap, out, ret);
     case CL_DEVICE_BUILT_IN_KERNELS: INFOS("");

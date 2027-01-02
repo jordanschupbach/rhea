@@ -52,7 +52,7 @@ typedef struct {
 } Gpu;
 #define GPU(d) ((Gpu *)(d)->priv)
 
-typedef struct { NativeProgram base; CUmod mod; CUfn *fn; } GpuProgram;
+typedef struct { NativeProgram base; CUmod mod; CUfn *fn; char *ptx; } GpuProgram;
 
 static int cuda_error(int e) { return !e ? CL_SUCCESS : e == CUDA_OOM ? CL_MEM_OBJECT_ALLOCATION_FAILURE : CL_OUT_OF_RESOURCES; }
 #define ON(d) do { int e_ = cuCtxSetCurrent(GPU(d)->ctx); if (e_) return cuda_error(e_); } while (0)
@@ -82,24 +82,23 @@ static void cuda_unbuild(cl_device_id d, NativeProgram *n) {
     GpuProgram *p = (GpuProgram *)n;
     if (!p) return;
     if (p->mod && !cuCtxSetCurrent(GPU(d)->ctx)) cuModuleUnload(p->mod);
-    free(p->fn);
+    free(p->fn); free(p->ptx);
     free(p);
 }
 
-static int cuda_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *log) {
+static int cuda_ptx(cl_device_id d, rh_Module *m, char *ptx, NativeProgram **out, Text *log) { /* ptx: malloced; it belongs to the program afterwards */
     GpuProgram *p;
     int opt[2] = {5, 6}, e, i; /* the buffer for errors and its size */
     void *val[2];
-    char err[4096] = "", *ptx;
-    ON(d);
-    if (!(p = calloc(1, sizeof *p))) return CL_OUT_OF_HOST_MEMORY;
+    char err[4096] = "";
+    if ((e = cuCtxSetCurrent(GPU(d)->ctx)) != 0) { free(ptx); return cuda_error(e); }
+    if (!(p = calloc(1, sizeof *p))) { free(ptx); return CL_OUT_OF_HOST_MEMORY; }
+    p->ptx = ptx;
     p->fn = calloc((size_t)m->nkernel + 1, sizeof *p->fn);
-    ptx = rh_emit_ptx(m, d->sm);
-    if (!p->fn || !ptx) { free(ptx); cuda_unbuild(d, &p->base); return CL_OUT_OF_HOST_MEMORY; }
+    if (!p->fn || !ptx) { cuda_unbuild(d, &p->base); return CL_OUT_OF_HOST_MEMORY; }
     val[0] = err;
     val[1] = (void *)(uintptr_t)(sizeof err - 1);
     e = cuModuleLoadDataEx(&p->mod, ptx, 2, opt, val);
-    free(ptx);
     if (e) p->mod = NULL;
     for (i = 0; i < m->nkernel && !e; i++) {
         char name[512];
@@ -109,6 +108,15 @@ static int cuda_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *l
     if (e) { text_f(log, "error: the driver rejected the code (error %d)\n%s\n", e, err); cuda_unbuild(d, &p->base); return CL_BUILD_PROGRAM_FAILURE; }
     *out = &p->base;
     return CL_SUCCESS;
+}
+static int cuda_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *log) { return cuda_ptx(d, m, rh_emit_ptx(m, d->sm), out, log); }
+static void cuda_keep(cl_device_id d, NativeProgram *p, Text *t) { (void)d; put_s(t, ((GpuProgram *)p)->ptx); } /* the driver has a cache of its own for what it makes of this */
+static int cuda_found(cl_device_id d, rh_Module *m, In *in, NativeProgram **out) {
+    Text log = {0};
+    const char *ptx = get_s(in);
+    int e = ptx ? cuda_ptx(d, m, strdup(ptx), out, &log) : CL_BUILD_PROGRAM_FAILURE;
+    free(log.p);
+    return e;
 }
 
 static size_t cuda_maxgroup(cl_device_id d, NativeProgram *n, int k) {
@@ -154,7 +162,7 @@ static int cuda_run(cl_device_id d, Launch *l) {
     return e ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
 }
 
-static const DevOps cuda_ops = {cuda_build, cuda_unbuild, cuda_alloc, cuda_free, cuda_write, cuda_read, cuda_copy, cuda_fill, cuda_run, NULL, cuda_maxgroup, cuda_shared};
+static const DevOps cuda_ops = {cuda_build, cuda_unbuild, cuda_alloc, cuda_free, cuda_write, cuda_read, cuda_copy, cuda_fill, cuda_run, NULL, cuda_maxgroup, cuda_shared, NULL, cuda_keep, cuda_found};
 
 static int cuda_load(void) {
     void *h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -201,6 +209,7 @@ static int cuda_probe(cl_device_id *out, int max) {
         d->cacheline = 128;
         d->wave = 32;
         d->subgroups = 1;
+        d->flatom = RH_FA_ADD32 | RH_FA_ADD64;
         d->ecc = a[AT_ECC];
         d->unified = a[AT_INTEGRATED];
         out[found++] = d;

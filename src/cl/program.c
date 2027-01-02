@@ -15,11 +15,25 @@ static void on_big_stack(void (*fn)(void *), void *arg) { /* the compilers need 
     pthread_attr_destroy(&a);
 }
 
+static void build_keep(cl_device_id d, Build *b) {
+    Text t = {0};
+    int i;
+    put(&t, "                        ", 24); /* see store_write */
+    put_s(&t, b->log);
+    put_n(&t, b->npre);
+    for (i = 0; i < b->npre; i++) put_s(&t, b->pre[i]);
+    mod_put(b->mod, &t);
+    d->ops->keep(d, b->native, &t);
+    store_write(b->name, &t);
+    free(t.p);
+}
+
 static void build_clear(cl_device_id d, Build *b) {
     int i;
+    if (b->native && *b->name && ((NativeHead *)b->native)->grown) build_keep(d, b); /* there is more code now */
     if (b->native) d->ops->unbuild(d, b->native);
     if (b->vars) rhea_clReleaseMemObject(b->vars);
-    rh_free(b->mod);
+    mod_free(b->mod);
     for (i = 0; i < b->npre; i++) free(b->pre[i]);
     free(b->pre); free(b->options); free(b->log);
     memset(b, 0, sizeof *b);
@@ -34,6 +48,20 @@ static int build_add(Build *b, char *text) { /* takes text over */
     return 0;
 }
 
+static char *options_of(const Build *b) { /* only those for the language, for texts whose macros are expanded already; malloced */
+    Text opt = {0};
+    const char *s = b->options ? b->options : "";
+    text_f(&opt, "%s", "");
+    while (*s) {
+        size_t l;
+        while (*s == ' ') s++;
+        l = strcspn(s, " ");
+        if (!strncmp(s, "-cl-", 4)) text_f(&opt, "%.*s ", (int)l, s);
+        s += l;
+    }
+    return opt.p;
+}
+
 typedef struct {
     cl_device_id dev;
     Build *b;
@@ -43,27 +71,65 @@ typedef struct {
     int ok;
 } Job;
 
+static void build_options(cl_device_id d, rh_Options *o) {
+    const char *soft = getenv("RHEA_SOFT_MATH");
+    memset(o, 0, sizeof *o);
+    o->target = d->host ? RH_CPU : RH_GPU;
+    o->weak_div = d->weak;
+    o->no_double = d->nodouble;
+    o->waves = d->subgroups;
+    o->flatom = d->flatom;
+    o->flush32 = d->flush;
+    o->simd = d->simd;
+    o->soft_math = o->simd || (soft && *soft == '1');
+}
+
+static int build_find(Job *j) { /* is it in the store? */
+    Build *b = j->b;
+    size_t n;
+    char *file = store_read(b->name, &n);
+    const char *log;
+    In in = {0};
+    int i, count, had = b->npre;
+    if (!file) return 0;
+    in.p = file + 24;
+    in.n = n - 24;
+    log = get_s(&in);
+    count = get_i(&in, 1 << 20);
+    for (i = 0; i < count && !in.bad; i++) { const char *s = get_s(&in); if (!had && (!s || build_add(b, strdup(s)))) in.bad = 1; }
+    b->mod = mod_get(&in);
+    if (!b->mod || j->dev->ops->load(j->dev, b->mod, &in, &b->native) != CL_SUCCESS) {
+        mod_free(b->mod);
+        b->mod = NULL;
+        while (b->npre > had) free(b->pre[--b->npre]);
+        free(file);
+        return 0;
+    }
+    ((Kept *)b->mod)->file = file;
+    ((Kept *)b->mod)->b = b;
+    ((Kept *)b->mod)->dev = j->dev;
+    b->log = log ? strdup(log) : NULL;
+    if (getenv("RHEA_DEBUG")) fprintf(stderr, "rhea: program %s is from the cache\n", b->name);
+    return 1;
+}
+
 static void build_run(void *arg) {
     Job *j = arg;
     Build *b = j->b;
     rh_Options o;
     Text log = {0};
     char *l = NULL;
-    const char *one = j->src, *soft = getenv("RHEA_SOFT_MATH");
-    memset(&o, 0, sizeof o);
-    o.target = j->dev->host ? RH_CPU : RH_GPU;
-    o.weak_div = j->dev->weak;
-    o.no_double = j->dev->nodouble;
-    o.waves = j->dev->subgroups;
-    o.flush32 = j->dev->flush;
-    o.simd = j->dev->simd;
-    o.soft_math = o.simd || (soft && *soft == '1');
+    const char *one = j->src, *const *src = j->src ? &one : (const char *const *)b->pre;
+    int nsrc = j->src ? 1 : b->npre;
+    build_options(j->dev, &o);
     o.check_only = j->want != CL_PROGRAM_BINARY_TYPE_EXECUTABLE;
     o.options = b->options;
     o.headers = j->headers;
     o.nheaders = j->nheaders;
     j->ok = 0;
-    b->mod = rh_compile(&o, j->src ? &one : (const char *const *)b->pre, j->src ? 1 : b->npre, &l);
+    b->name[0] = 0;
+    if (!store_name(j->dev, &o, src, nsrc, b->name) && build_find(j)) { j->ok = 1; b->type = j->want; b->status = CL_BUILD_SUCCESS; return; }
+    b->mod = rh_compile(&o, src, nsrc, &l);
     if (l) { text_f(&log, "%s", l); free(l); }
     if (b->mod) {
         if (j->src && build_add(b, rh_preprocess(&o, j->src, NULL))) j->ok = 0;
@@ -73,7 +139,22 @@ static void build_run(void *arg) {
     b->log = log.p;
     b->type = j->ok ? j->want : CL_PROGRAM_BINARY_TYPE_NONE;
     b->status = j->ok ? CL_BUILD_SUCCESS : CL_BUILD_ERROR;
+    if (j->ok && *b->name) build_keep(j->dev, b);
 }
+
+/* The whole of a module that came from the store, compiled again, for code that nobody needed before. */
+typedef struct { Kept *k; rh_Module *m; } Again;
+static void again_run(void *arg) {
+    Again *a = arg;
+    rh_Options o;
+    char *opt = options_of(a->k->b), *l = NULL;
+    build_options(a->k->dev, &o);
+    o.options = opt;
+    a->m = rh_compile(&o, (const char *const *)a->k->b->pre, a->k->b->npre, &l);
+    free(opt);
+    free(l);
+}
+static rh_Module *mod_again(rh_Module *m) { Again a; a.k = (Kept *)m; a.m = NULL; on_big_stack(again_run, &a); return a.m; }
 
 static cl_program prog_new(cl_context c) {
     cl_program p = obj_new(sizeof *p, MAGIC_PROG);
@@ -113,25 +194,17 @@ static size_t bin_write(Build *b, unsigned char *out) {
     size_t n = 0;
     uint32_t v;
     int i;
-    Text opt = {0};
-    const char *s = b->options ? b->options : "";
+    char *opt;
     if (!b->npre) return 0;
-    text_f(&opt, "%s", "");
-    while (*s) { /* only options for the language: macros are expanded already */
-        size_t l;
-        while (*s == ' ') s++;
-        l = strcspn(s, " ");
-        if (!strncmp(s, "-cl-", 4)) text_f(&opt, "%.*s ", (int)l, s);
-        s += l;
-    }
+    if (!(opt = options_of(b))) return 0;
 #define PUT(p, k) do { if (out) memcpy(out + n, (p), (k)); n += (k); } while (0)
     PUT(binmagic, 8);
     v = b->type; PUT(&v, 4);
     v = (uint32_t)b->npre; PUT(&v, 4);
-    v = (uint32_t)opt.n; PUT(&v, 4); PUT(opt.p, opt.n);
+    v = (uint32_t)strlen(opt); PUT(&v, 4); PUT(opt, v);
     for (i = 0; i < b->npre; i++) { v = (uint32_t)strlen(b->pre[i]); PUT(&v, 4); PUT(b->pre[i], v); }
 #undef PUT
-    free(opt.p);
+    free(opt);
     return n;
 }
 

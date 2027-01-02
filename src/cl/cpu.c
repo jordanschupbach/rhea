@@ -7,13 +7,16 @@
 
 struct Work;
 struct NativeProgram {
+    NativeHead head;
     Loaded *code;           /* of the kernels in fn */
     void (**fn)(void *, char *);
     size_t *stack;          /* for one work-item of each kernel with barriers, otherwise 0 */
-    struct Simd { int lanes, barriers; int (*fn)(struct Work *, char *, char *, uint64_t, uint32_t); size_t frame, size; void *code; } *simd; /* our own code, three for each kernel, made when it is needed; see SIMD_ */
+    struct Simd { int lanes, barriers; int (*fn)(struct Work *, char *, char *, uint64_t, uint32_t); size_t frame, size, n; void *code; int *at, nat; uint64_t base; } *simd; /* our own code, three for each kernel, made when it is needed; see SIMD_ */
     atomic_int *ns;      /* what a group of each kernel takes */
+    size_t nobj;            /* of the object file that code was made of */
     char *globals;
     rh_Module *mod;
+    rh_Module *full; char *again; /* of a program from the store: all of its module, and constants for the code that is made from that */
     int lanes;              /* 16 or 8 */
 };
 
@@ -143,28 +146,59 @@ static int simd_group(Worker *t, Work *g, const struct Simd *s, const struct Sim
     return CL_SUCCESS;
 }
 
+static char *globals_make(rh_Module *m) { /* the program-scope constants, aligned */
+    size_t n = rh_globals(m, NULL, 0);
+    char *p;
+    if (posix_memalign((void **)&p, 128, n + 128)) return NULL;
+    memset(p, 0, n + 128);
+    rh_globals(m, p, (uint64_t)(uintptr_t)p);
+    return p;
+}
+
+static int simd_code(struct Simd *s) { /* makes its code ready to run */
+    union { void *p; int (*fn)(struct Work *, char *, char *, uint64_t, uint32_t); } u;
+    if (mprotect(s->code, s->size, PROT_READ | PROT_EXEC)) return -1;
+    u.p = s->code;
+    s->fn = u.fn;
+    return 0;
+}
+static int simd_room(struct Simd *s, const void *code) {
+    s->size = (s->n + 4095) & ~(size_t)4095;
+    s->code = mmap(NULL, s->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (s->code == MAP_FAILED) { s->code = NULL; return -1; }
+    memcpy(s->code, code, s->n);
+    return 0;
+}
+
 static const struct Simd *simd_get(NativeProgram *p, int kernel, int kind) { /* NULL if it cannot be made; one call at a time for each program */
     struct Simd *s = &p->simd[3 * kernel + kind];
-    union { void *p; int (*fn)(struct Work *, char *, char *, uint64_t, uint32_t); } u;
+    rh_Module *m = p->mod;
+    char *globals = p->globals;
     rh_X64 x;
     if (s->fn) return s;
     if (s->lanes) return NULL; /* tried before */
+    if (!m->priv) {
+        if (!p->full) p->full = mod_again(m);
+        if (!p->full || (!p->again && !(p->again = globals_make(p->full)))) return NULL;
+        m = p->full;
+        globals = p->again;
+    }
     s->lanes = kind == SIMD_ONE ? 1 : p->lanes;
-    if (rh_emit_x64(p->mod, kernel, s->lanes, kind == SIMD_FULL, p->lanes == 8, (uint64_t)(uintptr_t)p->globals, &x)) {
+    p->head.grown = 1;
+    if (rh_emit_x64(m, kernel, s->lanes, kind == SIMD_FULL, p->lanes == 8, (uint64_t)(uintptr_t)globals, &x)) {
         if (getenv("RHEA_DEBUG")) fprintf(stderr, "rhea: kernel %s %s: %s\n", p->mod->kernel[kernel].name, kind == SIMD_ONE ? "becomes C" : "runs without SIMD", x.why);
         return NULL;
     }
-    s->size = (x.n + 4095) & ~(size_t)4095;
-    s->code = mmap(NULL, s->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (s->code == MAP_FAILED) { s->code = NULL; free(x.code); return NULL; }
-    memcpy(s->code, x.code, x.n);
-    free(x.code);
-    if (mprotect(s->code, s->size, PROT_READ | PROT_EXEC)) return NULL;
-    u.p = s->code;
+    s->n = x.n;
     s->frame = x.frame;
     s->barriers = x.barriers;
-    s->fn = u.fn;
-    return s;
+    free(s->at); /* of the store, which had no code */
+    s->at = x.at;
+    s->nat = x.nat;
+    s->base = (uint64_t)(uintptr_t)globals;
+    if (!simd_room(s, x.code)) simd_code(s);
+    free(x.code);
+    return s->fn ? s : NULL;
 }
 
 /* ---- the pool ---- */
@@ -353,19 +387,18 @@ static void cpu_unbuild(cl_device_id d, NativeProgram *p) {
     (void)d;
     if (!p) return;
     unload(p->code);
-    if (p->simd) for (i = 0; i < 3 * p->mod->nkernel; i++) if (p->simd[i].code) munmap(p->simd[i].code, p->simd[i].size);
-    free(p->simd); free(p->globals); free(p->ns);
+    if (p->simd) for (i = 0; i < 3 * p->mod->nkernel; i++) { if (p->simd[i].code) munmap(p->simd[i].code, p->simd[i].size); free(p->simd[i].at); }
+    rh_free(p->full);
+    consts_free(&p->head.consts);
+    free(p->simd); free(p->globals); free(p->again); free(p->ns);
     free(p->fn); free(p->stack); free(p);
 }
 
 static int simd_build(NativeProgram *p, rh_Module *m, int single) { /* 0 if it can do all kernels */
-    size_t n = rh_globals(m, NULL, 0);
     int i, left = 0;
     p->simd = calloc((size_t)m->nkernel * 3 + 1, sizeof *p->simd);
-    if (posix_memalign((void **)&p->globals, 128, n + 128)) p->globals = NULL;
-    if (!p->simd || !p->globals) { free(p->simd); p->simd = NULL; return 1; }
-    memset(p->globals, 0, n + 128);
-    rh_globals(m, p->globals, (uint64_t)(uintptr_t)p->globals);
+    p->globals = globals_make(m);
+    if (!p->simd || !p->globals || consts_make(&p->head.consts, m)) { free(p->simd); p->simd = NULL; return 1; }
     for (i = 0; i < m->nkernel; i++) {
         if (single) p->simd[3 * i + SIMD_FULL].lanes = p->lanes; /* do not even try */
         if (simd_get(p, i, SIMD_FULL)) m->kernel[i].wave = p->lanes;
@@ -374,21 +407,43 @@ static int simd_build(NativeProgram *p, rh_Module *m, int single) { /* 0 if it c
     return left;
 }
 
-static int cpu_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *log) {
+static NativeProgram *cpu_new(cl_device_id d, rh_Module *m) {
     NativeProgram *p = calloc(1, sizeof *p);
-    union { void *p; void (*init)(void); void (*fn)(void *, char *); } u;
-    const char *what = "code";
-    char *c, *obj, *msg = NULL;
-    size_t n;
-    int i, bad;
-    if (!p) return CL_OUT_OF_HOST_MEMORY;
+    if (!p) return NULL;
     p->mod = m;
     p->lanes = d->simd;
     p->fn = calloc((size_t)m->nkernel + 1, sizeof *p->fn);
     p->stack = calloc((size_t)m->nkernel + 1, sizeof *p->stack);
     p->ns = calloc((size_t)m->nkernel + 1, sizeof *p->ns);
-    if (p->fn && p->stack && p->ns && d->simd && !simd_build(p, m, d->single)) { *out = p; return CL_SUCCESS; }
-    if (!p->fn || !p->stack || !p->ns) { cpu_unbuild(d, p); return CL_OUT_OF_HOST_MEMORY; }
+    if (!p->fn || !p->stack || !p->ns) { cpu_unbuild(d, p); return NULL; }
+    return p;
+}
+
+/* file: an object file that our C compiler made, malloced; it belongs to the program afterwards */
+static int cpu_object(NativeProgram *p, char *file, size_t n, const char **what) {
+    union { void *p; void (*init)(void); void (*fn)(void *, char *); } u;
+    int i;
+    *what = "code";
+    if (!file || !(p->code = load_object(file, cpu_symbol, what))) return -1;
+    p->nobj = n;
+    for (i = 0; i < p->mod->nkernel; i++) {
+        char name[512];
+        snprintf(name, sizeof name, "k_%s", p->mod->kernel[i].name);
+        if (!(u.p = loaded_symbol(p->code, name))) return -1;
+        p->fn[i] = u.fn;
+    }
+    if ((u.p = loaded_symbol(p->code, "k__init")) != NULL) u.init();
+    return 0;
+}
+
+static int cpu_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *log) {
+    NativeProgram *p = cpu_new(d, m);
+    const char *what;
+    char *c, *obj, *msg = NULL;
+    size_t n = 0;
+    int i;
+    if (!p) return CL_OUT_OF_HOST_MEMORY;
+    if (d->simd && !simd_build(p, m, d->single)) { p->head.grown = 0; *out = p; return CL_SUCCESS; }
     for (i = 0; i < m->nkernel; i++) {
         const rh_Kernel *k = &m->kernel[i];
         if (k->privsize > 32 << 20) { text_f(log, "error: kernel '%s' uses %d bytes of private memory\n", k->name, k->privsize); cpu_unbuild(d, p); return CL_BUILD_PROGRAM_FAILURE; }
@@ -400,15 +455,66 @@ static int cpu_build(cl_device_id d, rh_Module *m, NativeProgram **out, Text *lo
     free(c);
     if (!obj && msg) text_f(log, "%s\n", msg);
     free(msg);
-    bad = !obj || !(p->code = load_object(obj, cpu_symbol, &what));
-    if (obj && bad) text_f(log, "error: there is no %s\n", what);
-    for (i = 0; i < m->nkernel && !bad; i++) {
-        char name[512];
-        snprintf(name, sizeof name, "k_%s", m->kernel[i].name);
-        if (!(u.p = loaded_symbol(p->code, name))) bad = 1; else p->fn[i] = u.fn;
+    if (cpu_object(p, obj, n, &what)) {
+        if (obj && !p->code) text_f(log, "error: there is no %s\n", what);
+        text_f(log, "error: the CPU back end failed\n");
+        cpu_unbuild(d, p);
+        return CL_BUILD_PROGRAM_FAILURE;
     }
-    if (!bad && (u.p = loaded_symbol(p->code, "k__init")) != NULL) u.init();
-    if (bad) { text_f(log, "error: the CPU back end failed\n"); cpu_unbuild(d, p); return CL_BUILD_PROGRAM_FAILURE; }
+    p->head.grown = 0;
+    *out = p;
+    return CL_SUCCESS;
+}
+
+static void cpu_keep(cl_device_id d, NativeProgram *p, Text *t) {
+    size_t i, k, nk = (size_t)p->mod->nkernel;
+    (void)d;
+    put_b(t, p->stack, nk * sizeof *p->stack);
+    put_b(t, p->code ? p->code->file : NULL, p->nobj);
+    put_n(t, p->simd != NULL);
+    if (!p->simd) return;
+    consts_put(&p->head.consts, t);
+    for (i = 0; i < 3 * nk; i++) {
+        const struct Simd *s = &p->simd[i];
+        size_t at;
+        put_n(t, s->lanes); put_n(t, s->barriers); put_n(t, (int64_t)s->frame);
+        put_b(t, s->fn ? s->at : NULL, s->fn ? (size_t)s->nat * sizeof *s->at : 0);
+        at = t->n + 8;
+        put_b(t, s->code, s->fn ? s->n : 0);
+        if (s->fn && !t->bad) for (k = 0; k < (size_t)s->nat; k++) move_by(t->p + at, (size_t)s->at[k], 0 - s->base);
+    }
+}
+
+static int cpu_load(cl_device_id d, rh_Module *m, In *in, NativeProgram **out) {
+    NativeProgram *p = cpu_new(d, m);
+    size_t i, k, n, nk = (size_t)m->nkernel;
+    const char *what;
+    char *obj;
+    if (!p) return CL_OUT_OF_HOST_MEMORY;
+    free(p->stack);
+    p->stack = get_all(in, nk * sizeof *p->stack);
+    obj = get_b(in, &n);
+    if (in->bad || !n) free(obj); else if (cpu_object(p, obj, n, &what)) in->bad = 1;
+    if (get_i(in, 1) && !consts_get(&p->head.consts, in)) {
+        p->simd = calloc(nk * 3 + 1, sizeof *p->simd);
+        if (!p->simd || posix_memalign((void **)&p->globals, 128, p->head.consts.n + 128)) { p->globals = NULL; in->bad = 1; }
+        else { memset(p->globals, 0, p->head.consts.n + 128); consts_write(&p->head.consts, p->globals, (uint64_t)(uintptr_t)p->globals); }
+        for (i = 0; i < 3 * nk && !in->bad; i++) {
+            struct Simd *s = &p->simd[i];
+            const char *code;
+            s->lanes = get_i(in, 16); s->barriers = get_i(in, INT32_MAX); s->frame = (size_t)get_n(in);
+            s->at = get_b(in, &n);
+            s->nat = (int)(n / sizeof *s->at);
+            s->n = (size_t)get_n(in);
+            s->base = (uint64_t)(uintptr_t)p->globals;
+            if (!(code = get(in, s->n)) || !s->n) continue;
+            for (k = 0; k < (size_t)s->nat; k++) if (s->n < 8 || s->at[k] < 0 || (size_t)s->at[k] > s->n - 8) { in->bad = 1; break; }
+            if (in->bad || simd_room(s, code)) { in->bad = 1; break; }
+            for (k = 0; k < (size_t)s->nat; k++) move_by(s->code, (size_t)s->at[k], s->base);
+            if (simd_code(s)) in->bad = 1;
+        }
+    }
+    if (in->bad) { cpu_unbuild(d, p); return CL_BUILD_PROGRAM_FAILURE; }
     *out = p;
     return CL_SUCCESS;
 }
@@ -441,7 +547,7 @@ static int cpu_quick(Launch *l) { /* what our own code can do has its private me
     return p->simd && l->local[0] > 1 && l->local[0] % (size_t)p->lanes == 0 && p->simd[3 * l->index + SIMD_FULL].fn != NULL;
 }
 
-static const DevOps cpu_ops = {cpu_build, cpu_unbuild, cpu_alloc, cpu_free, cpu_write, cpu_read, cpu_copy, cpu_fill, cpu_run, NULL, cpu_maxgroup, NULL, cpu_quick};
+static const DevOps cpu_ops = {cpu_build, cpu_unbuild, cpu_alloc, cpu_free, cpu_write, cpu_read, cpu_copy, cpu_fill, cpu_run, NULL, cpu_maxgroup, NULL, cpu_quick, cpu_keep, cpu_load};
 
 static unsigned long sysnum(const char *path, unsigned long other) { /* the number in a file, with K or M after it */
     FILE *f = fopen(path, "r");
@@ -496,6 +602,7 @@ static int cpu_probe(cl_device_id d) {
         fclose(f);
     }
     if (!seen) d->simd = 0;
+    d->flatom = RH_FA_ADD32 | RH_FA_ADD64 | RH_FA_MINMAX32 | RH_FA_MINMAX64;
     d->mhz = (cl_uint)(sysnum("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", 0) / 1000);
     d->cachesize = sysnum("/sys/devices/system/cpu/cpu0/cache/index3/size", 1 << 20);
     d->cacheline = (cl_uint)sysnum("/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size", 64);

@@ -7,6 +7,7 @@
 #include "parse_host.c"
 #include "builtin.c"
 #include "gen.c"
+#include "dual.c"
 #include "gen_wide.c"
 #include "gen_host.c"
 #include "gen_cxx.c"
@@ -74,7 +75,8 @@ static void cc_keywords(CC *C) {
 static int cc_options(CC *C, const char *o, Buf *defs, char *bad, size_t nbad) {
     static const char *const known[] = {"-cl-opt-disable", "-cl-strict-aliasing", "-cl-mad-enable", "-cl-no-signed-zeros", "-cl-unsafe-math-optimizations", "-cl-finite-math-only",
         "-cl-denorms-are-zero", "-cl-uniform-work-group-size", "-cl-no-subgroup-ifp", "-create-library", "-enable-link-options", "-g", "-O0", "-O1", "-O2", "-O3"};
-    char w[4096];
+    size_t max = o ? strlen(o) + 1 : 1; /* a word may hold the code of a whole kernel */
+    char *w = cc_xalloc(NULL, max);
     while (o && *o) {
         size_t n = 0, i;
         char q = 0;
@@ -83,12 +85,12 @@ static int cc_options(CC *C, const char *o, Buf *defs, char *bad, size_t nbad) {
         for (; *o && (q || (*o != ' ' && *o != '\t' && *o != '\n')); o++) {
             if (q ? *o == q : *o == '"' || *o == '\'') { q = q ? 0 : *o; continue; }
             if (*o == '\\' && (o[1] == '"' || o[1] == '\\' || o[1] == ' ')) o++;
-            if (n < sizeof w - 1) w[n++] = *o;
+            if (n < max - 1) w[n++] = *o;
         }
         w[n] = 0;
         if ((!strcmp(w, "-D") || !strcmp(w, "-I")) && *o) { /* the value is the next word */
             while (*o == ' ') o++;
-            for (; *o && (q || *o != ' '); o++) { if (q ? *o == q : *o == '"' || *o == '\'') { q = q ? 0 : *o; continue; } if (*o == '\\' && (o[1] == '"' || o[1] == '\\' || o[1] == ' ')) o++; if (n < sizeof w - 1) w[n++] = *o; }
+            for (; *o && (q || *o != ' '); o++) { if (q ? *o == q : *o == '"' || *o == '\'') { q = q ? 0 : *o; continue; } if (*o == '\\' && (o[1] == '"' || o[1] == '\\' || o[1] == ' ')) o++; if (n < max - 1) w[n++] = *o; }
             w[n] = 0;
         }
         if (w[0] == '-' && w[1] == 'D' && w[2]) {
@@ -115,8 +117,10 @@ static int cc_options(CC *C, const char *o, Buf *defs, char *bad, size_t nbad) {
         continue;
 unknown:
         if (bad) snprintf(bad, nbad, "%s", w);
+        free(w);
         return -1;
     }
+    free(w);
     return 0;
 }
 
@@ -142,7 +146,7 @@ static void cc_delete(CC *C) {
     int i;
     for (i = 0; i < C->nfn; i++) { free(C->fnv[i]->ins); free(C->fnv[i]->call); free(C->fnv[i]->reg); free(C->fnv[i]->slot); }
     for (i = 0; i < C->nglob; i++) free(C->glob[i].rel);
-    free(C->fnv); free(C->kern); free(C->glob); free(C->str); free(C->bind); free(C->todo); free(C->ifs); free(C->ipath); free(C->log.p);
+    free(C->duin); free(C->dutape); free(C->fnv); free(C->kern); free(C->glob); free(C->str); free(C->bind); free(C->todo); free(C->ifs); free(C->ipath); free(C->log.p);
     for (c = C->chunks; c; c = n) { n = c->next; free(c); }
     free(C);
 }
@@ -215,7 +219,7 @@ static void cc_vars(CC *C, rh_Module *m) { /* the first values of the program-sc
     }
 }
 
-rh_Module *rh_compile(const rh_Options *o, const char *const *src, int nsrc, char **log) {
+static rh_Module *cc_compile(const rh_Options *o, const char *const *src, int nsrc, char **log, int *dual) {
     CC *C = cc_new(o);
     rh_Module *m = NULL;
     static const rh_Module none;
@@ -234,6 +238,8 @@ rh_Module *rh_compile(const rh_Options *o, const char *const *src, int nsrc, cha
         if (o->weak_div) { cc_begin(C, "<prelude>", "#define WEAK_DIV\n"); cc_drain(C); }
         cc_begin(C, "<prelude>", (const char *)prelude_cl);
         cc_parse(C);
+        C->dual = *dual;
+        if (C->dual) { cc_begin(C, "<rules>", (const char *)rules_cl); cc_parse(C); }
         cc_begin(C, "<images>", (const char *)image_cl);
         cc_parse(C);
         { char s[40]; sprintf(s, "#define RH_GROUP %d\n%s", o->target == RH_CPU ? RH_GROUP_CPU : RH_GROUP_GPU, o->waves ? "#define WAVES\n" : ""); cc_begin(C, "<groups>", s); cc_drain(C); }
@@ -262,6 +268,7 @@ rh_Module *rh_compile(const rh_Options *o, const char *const *src, int nsrc, cha
         ok = 1;
     }
     free(defs.p);
+    if (!ok && C->wantdual) { *dual = 1; cc_delete(C); return NULL; }
     if (log) *log = cc_takelog(C);
     if (!ok) { cc_delete(C); return NULL; }
     m = cc_xalloc(NULL, sizeof *m);
@@ -270,6 +277,16 @@ rh_Module *rh_compile(const rh_Options *o, const char *const *src, int nsrc, cha
     m->str = C->str; m->nstr = C->nstr;
     m->priv = C;
     C->o = NULL;
+    return m;
+}
+
+/* The rules for derivatives are only read if the program takes some; if that turns out later, as with names from options or headers, we begin again. */
+rh_Module *rh_compile(const rh_Options *o, const char *const *src, int nsrc, char **log) {
+    int i, dual = 0, had;
+    rh_Module *m;
+    for (i = 0; i < nsrc; i++) if (strstr(src[i], "rhea_dual") || strstr(src[i], "rhea_part")) dual = 1;
+    had = dual;
+    if (!(m = cc_compile(o, src, nsrc, log, &dual)) && dual != had) m = cc_compile(o, src, nsrc, log, &dual);
     return m;
 }
 

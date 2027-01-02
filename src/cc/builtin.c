@@ -56,7 +56,7 @@ static const struct { const char *name, *sig; int kind, i; } builtins[] = {
     {"sub_group_scan_inclusive_max", "", B_GROUP, 1}, {"sub_group_scan_exclusive_add", "", B_GROUP, 1}, {"sub_group_scan_exclusive_min", "", B_GROUP, 1}, {"sub_group_scan_exclusive_max", "", B_GROUP, 1},
     {"sub_group_all", "", B_GROUP, 0}, {"sub_group_any", "", B_GROUP, 0}, {"work_group_broadcast", "", B_GROUP, 2}, {"sub_group_broadcast", "", B_GROUP, 3}, {"__rh_sub_groups", "", B_SUBGROUP, 0},
     {"__rh_wave_elect", "", B_WAVE, W_ELECT}, {"__rh_wave_size", "", B_WAVE, W_SIZE}, {"__rh_wave_most", "", B_WAVE, W_MOST}, {"__rh_wave_count", "", B_WAVE, W_COUNT}, {"__rh_wave_id", "", B_WAVE, W_ID}, {"__rh_wave_lid", "", B_WAVE, W_LID},
-    {"printf", "", B_PRINTF, 0}, {"shuffle", "", B_SHUFFLE, 0}, {"shuffle2", "", B_SHUFFLE2, 0},
+    {"printf", "", B_PRINTF, 0}, {"rhea_dual", "", B_DUAL, 0}, {"rhea_part", "", B_DUAL, 1}, {"shuffle", "", B_SHUFFLE, 0}, {"shuffle2", "", B_SHUFFLE2, 0},
 #define A(n, op, args) {"atomic_" n, args, B_ATOMIC, op}, {"atom_" n, args, B_ATOMIC, op}
     A("add", AT_ADD, "1"), A("sub", AT_SUB, "1"), A("xchg", AT_XCHG, "1"), A("cmpxchg", AT_CAS, "2"), A("min", AT_MIN, "1"), A("max", AT_MAX, "1"),
     A("and", AT_AND, "1"), A("or", AT_OR, "1"), A("xor", AT_XOR, "1"), A("inc", AT_ADD, "0"), A("dec", AT_SUB, "0"),
@@ -496,7 +496,7 @@ static Node *bi_call(CC *C, Tok *t, Node *args, int nargs) {
         } else { bi_count(C, t, nargs, want); relaxed = sig[1] == 'i'; }
         ty = bi_pointee(C, t, v[0], op != AT_LOAD);
         k = ty->kind;
-        if (!(k == INT || k == UINT || k == LONG || k == ULONG || ((k == FLOAT || k == DOUBLE) && (op == AT_XCHG || op == AT_CMPXCHG || op == AT_LOAD || op == AT_STORE))) || (ty->as == RH_PRIVATE && sig[1] != 'i')) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[0]->ty));
+        if (!(k == INT || k == UINT || k == LONG || k == ULONG || ((k == FLOAT || k == DOUBLE) && (op < AT_AND ? op != AT_CAS : op >= AT_LOAD))) || (ty->as == RH_PRIVATE && sig[1] != 'i')) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[0]->ty));
         if (want == 3 && (v[1]->ty->kind != PTR || !ty_same(ty_plain(C, v[1]->ty->base), ty_plain(C, ty), 0) || v[1]->ty->base->as == RH_CONSTANT)) cc_error(C, t, "'%s' needs a pointer to '%s' here, not '%s'", t->id->s, ty_str(C, ty_plain(C, ty)), ty_str(C, v[1]->ty));
         for (i = want == 3 ? 2 : 1; i < want; i++) v[i] = nd_conv(C, t, v[i], ty_plain(C, ty), "argument");
         if (flag) v[want++] = nd_int(C, t, ty_plain(C, ty), op == AT_XCHG);
@@ -529,6 +529,17 @@ static Node *bi_call(CC *C, Tok *t, Node *args, int nargs) {
         if (i == 9 && nargs == 3) v[2] = bi_as(C, t, v[2], FLOAT);
         n = bi_imagecall(C, t, v, nargs, i == 8 ? 0 : i == 9 ? 3 : i);
         return i == 8 ? bi_as(C, t, n, HALF) : n;
+    case B_DUAL: /* (x, dx, k) or (y, k), see dual.c */
+        if (!C->dual) { C->wantdual = 1; longjmp(C->err, 1); }
+        i = builtins[idx - 1].i;
+        bi_count(C, t, nargs, 3 - i);
+        ty = ty_plain(C, v[0]->ty);
+        if (ty_elem(ty)->kind != FLOAT && ty_elem(ty)->kind != DOUBLE) cc_error(C, t, "%s takes float or double numbers, not %s", t->id->s, ty_str(C, ty));
+        if (v[2 - i]->op != N_ICONST || v[2 - i]->i < 0 || v[2 - i]->i > 63) cc_error(C, t, "the direction of a derivative has to be a constant from 0 to 63");
+        if (!i) v[1] = nd_conv(C, t, v[1], ty, "argument");
+        n = bi_node(C, t, kind, ty, bi_list(C, v, 2 - i));
+        n->i = i; n->label = (int)v[2 - i]->i;
+        return n;
     case B_PRINTF:
         if (!nargs || (i = bi_string(C, v[0])) < 0) cc_error(C, t, "the format must be a string literal");
         n = bi_node(C, t, kind, C->base[INT], NULL);

@@ -204,6 +204,7 @@ static void sc_bind(CC *C, int kind, Ident *id, void *v) {
     b->kind = kind;
     b->id = id;
     b->old = kind == 2 ? (void *)id->label : kind ? (void *)id->tag : (void *)id->sym;
+    b->oldat = id->at[kind]; id->at[kind] = C->nbind;
     if (kind == 2) id->label = v; else if (kind) id->tag = v; else id->sym = v;
 }
 
@@ -211,14 +212,11 @@ static void sc_leave(CC *C, int mark) {
     while (C->nbind > mark) {
         Bind *b = &C->bind[--C->nbind];
         if (b->kind == 2) b->id->label = b->old; else if (b->kind) b->id->tag = b->old; else b->id->sym = b->old;
+        b->id->at[b->kind] = b->oldat;
     }
 }
 
-static int sc_here(CC *C, int kind, Ident *id, int mark) { /* bound since mark? */
-    int i;
-    for (i = mark; i < C->nbind; i++) if (C->bind[i].kind == kind && C->bind[i].id == id) return 1;
-    return 0;
-}
+static int sc_here(CC *C, int kind, Ident *id, int mark) { (void)C; return id->at[kind] > mark; } /* bound since mark? */
 
 static Sym *sym_new(CC *C, int kind, Tok *t, Type *ty) {
     Sym *s = NEW(C, Sym);
@@ -1441,9 +1439,11 @@ static Node *pd_local(CC *C) { /* a declaration inside a function; returns a lis
 static Sym *ps_label(CC *C, Tok *t) {
     Sym *s;
     if (t->id->label) return t->id->label;
+    if (t->id->ffn == C->fn && !C->cx) return t->id->flabel;
     for (s = C->fn->labels; s; s = s->next) if (s->name == t->id && !s->hidden) return s;
     s = sym_new(C, SY_LABEL, t, NULL);
     s->next = C->fn->labels;
+    t->id->flabel = s; t->id->ffn = C->fn;
     return C->fn->labels = s;
 }
 

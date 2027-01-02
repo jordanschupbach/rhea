@@ -9,6 +9,11 @@ int failures;
 static int started;
 __attribute__((constructor)) static void first(void) { started = 5; }
 __attribute__((noinline, unused)) static int real_name(int a) { return a + 1; }
+/* a definition for inlining only, as in gmp.h: it must not appear in the object, where it would refer to what is not there */
+int not_there(int a);
+int inline_only(int a);
+extern __inline__ __attribute__((__gnu_inline__)) int inline_only(int a) { return not_there(a) + 1; }
+int inline_only(int a);
 extern int other_name(int) __attribute__((alias("real_name")));
 extern int missing(void) __attribute__((weak));
 int soft(void); __attribute__((weak)) int soft(void) { return 3; }
