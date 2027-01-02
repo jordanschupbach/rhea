@@ -10,6 +10,7 @@ static Type *pd_typename(CC *C);
 static Type *pd_declarator(CC *C, Type *ty, Tok **name, Sym **params);
 static Node *bi_call(CC *C, Tok *t, Node *args, int nargs);
 static int bi_find(CC *C, Ident *id);
+static Sym *bi_lazy(CC *C, Ident *id);
 static Node *ps_block(CC *C);
 static Node *ph_call(CC *C, Tok *t, Node *fn);
 static Node *ph_generic(CC *C);
@@ -215,6 +216,8 @@ static void sc_leave(CC *C, int mark) {
         b->id->at[b->kind] = b->oldat;
     }
 }
+
+static void sc_global(CC *C, Ident *id, Sym *s) { if (C->plain) id->sym = s; else sc_bind(C, 0, id, s); } /* our own functions stay known after the block that needed them first */
 
 static int sc_here(CC *C, int kind, Ident *id, int mark) { (void)C; return id->at[kind] > mark; } /* bound since mark? */
 
@@ -1196,7 +1199,7 @@ static Node *px_primary(CC *C) {
         expect(C, ')');
         return n;
     case T_ID: {
-        Sym *s = t->id->sym;
+        Sym *s = t->id->sym ? t->id->sym : bi_lazy(C, t->id);
         if (t->id->kw == K_generic) return ph_generic(C);
         if (t->id->kw) break;
         next(C);
@@ -1623,7 +1626,7 @@ static void pd_function(CC *C, Tok *name, Type *ty, Sym *params, int st, Attr *a
     if (s && !ty_same(s->ty, ty, 0)) cc_error(C, name, "'%s' was declared with another type", name->id->s);
     if (!s) {
         s = sym_new(C, SY_FUNC, name, ty);
-        sc_bind(C, 0, name->id, s);
+        sc_global(C, name->id, s);
         *C->funcend = s;
         C->funcend = &s->next;
     }
@@ -1704,7 +1707,7 @@ static void pd_toplevel(CC *C) {
         if (ty->as != RH_GLOBAL) ty = ty_qual(C, ty, Q_CONST, RH_CONSTANT);
         s = name->id->sym;
         if (s && (s->kind != SY_VAR || s->hasinit) && !s->prelude) cc_error(C, name, "'%s' is declared twice", name->id->s);
-        if (!s || s->prelude) { s = sym_new(C, SY_VAR, name, ty); sc_bind(C, 0, name->id, s); s->next = C->externs; C->externs = s; }
+        if (!s || s->prelude) { s = sym_new(C, SY_VAR, name, ty); sc_global(C, name->id, s); s->next = C->externs; C->externs = s; }
         s->isglobal = 1;
         if (st & ST_STATIC) s->isstatic = 1;
         if (accept(C, '=')) {

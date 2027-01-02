@@ -35,6 +35,8 @@ typedef struct {
 
 /* Follows the argument block of every kernel, aligned to 8. */
 typedef struct { uint64_t offset[3], printf_buf, vars; uint32_t work_dim, pad; } rh_Hidden; /* vars: the address of the program-scope variables */
+/* Only PTX, after that: CUDA launches at most 65535 work-groups in the second and third dimension, so cuda_run may divide a launch. */
+typedef struct { uint32_t base[2], groups[2]; } rh_Part;
 
 /* The push constants of a kernel for Vulkan. The argument block follows, if there
    is room for it; otherwise args is its address. */
@@ -90,6 +92,7 @@ typedef struct { /* what a Vulkan device can do */
     int strict;              /* VK_KHR_shader_float_controls2: calculates just as written */
     int denorm32, denorm64, nan, rte; /* can be told to keep denormal numbers, NaN and infinity, and to round to even */
     int maxpush;             /* bytes of push constants */
+    int radv;                /* Mesa's driver for Radeons: see sp_hidden */
 } rh_SpvTarget;
 typedef struct {
     uint32_t *code; size_t n; /* malloced; n words */

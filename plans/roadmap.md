@@ -33,3 +33,12 @@ The Radeon has no shared virtual memory, so those tests do not apply to it.
 ## Done means
 - Phases 2 and 3: an ordinary OpenCL program, linked with `-lOpenCL`, gives checked results on both devices.
 - Every phase: tests pass when rhea is built by `rcc` and by gcc with sanitizers.
+
+## Compile speed
+
+- **Built-in functions on demand (done).** `cmake/prelude.c` runs during the build and turns `prelude.cl`, `image.cl`, `group.cl` and
+  `rules.cl` into a table with the text of each function, macros expanded, for each kind of device. `bi_lazy` in `src/cc/builtin.c` parses a
+  function when a program first needs it. Before, each program paid about 4 ms for all of them.
+- **Measured on real programs (done).** `just bench-compile t` builds 60 OpenCL programs of thea and the C files of its library.
+- **Open:** `fft` for the CPU still takes 17 ms, about 40% of it in `x_shapes` (`src/cc/x64_plan.c`); the C compiler is 5 to 8 times slower than tcc, and
+  `-O0` hardly saves time over `-O2`; the driver's share on the GPU, which is nearly all of it now, depends on how small our PTX and SPIR-V are.

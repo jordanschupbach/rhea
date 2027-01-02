@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #define CL_TARGET_OPENCL_VERSION 120
 #include <CL/cl.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <math.h>
@@ -335,12 +336,118 @@ static void in_process(const char *self, const Impl *im, int n) {
     quiet();
 }
 
+/* ---- thea: programs and C files of a real project ---- */
+
+enum { NSAMPLE = 60, NFILE = 200 };
+static int byname(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int list(const char *from, const char *end, char **out, int max) { /* the files whose names end so, sorted */
+    DIR *d = opendir(from);
+    struct dirent *e;
+    int n = 0;
+    if (!d) return 0;
+    while ((e = readdir(d)) && n < max) { size_t l = strlen(e->d_name), m = strlen(end); if (l > m && !strcmp(e->d_name + l - m, end)) { out[n] = malloc(strlen(from) + l + 3); sprintf(out[n++], "%s/%s", from, e->d_name); } }
+    closedir(d);
+    qsort(out, (size_t)n, sizeof *out, byname);
+    return n;
+}
+/* Some of the captured programs: at the same distances in the order of their names, without those that are there twice. */
+static int sample(const char *from, char **text, char **opt) {
+    static char *all[20000], *src[20000];
+    int n = list(from, ".cl", all, 20000), m = 0, i, j, k;
+    for (i = 0; i < n; i++) {
+        char *s = slurp(all[i]), *o, *t;
+        strcpy(all[i] + strlen(all[i]) - 3, ".opt"); o = slurp(all[i]);
+        t = malloc(strlen(s) + strlen(o) + 2); sprintf(t, "%s\n%s", o, s); /* the options are the first line */
+        free(s); free(o);
+        for (j = 0; j < m && strcmp(src[j], t); j++) {}
+        if (j < m) free(t); else src[m++] = t;
+    }
+    k = m < NSAMPLE ? m : NSAMPLE;
+    for (i = 0; i < k; i++) { char *s = src[(long)i * m / k], *e = strchr(s, '\n'); *e = 0; opt[i] = s; text[i] = e + 1; }
+    return k;
+}
+/* The child process for one implementation: builds each program three times. Prints "number ms ms_create bad"; with kernels, as some compile only then. */
+static int builds(const char *what, const char *from) {
+    char *text[NSAMPLE], *opt[NSAMPLE];
+    int n = sample(from, text, opt), i, j;
+    cl_start(what);
+    for (i = -1; i < n; i++) { /* the first one is not counted */
+        int q = i < 0 ? 0 : i, bad = 0;
+        double t[3];
+        char *src = malloc(strlen(text[q]) + 64);
+        for (j = 0; j < 3; j++) {
+            cl_int e;
+            const char *s = src;
+            cl_program p;
+            cl_kernel k[64];
+            cl_uint nk = 0;
+            sprintf(src, "#define SALT %d.%06de-30f\n%s", 1 + (int)(getpid() % 9), (int)((unsigned long long)(now() * 1e6) % 1000000), text[q]);
+            t[j] = now();
+            p = clCreateProgramWithSource(ctx, 1, &s, NULL, &e); CL(e);
+            if ((e = clBuildProgram(p, 1, &dev, opt[q], NULL, NULL)) != 0) {
+                char log[3000] = "";
+                bad = 1;
+                if (env("BENCH_VERBOSE")) { clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, sizeof log, log, NULL); fprintf(stderr, "program %d: %s\n", q, log); }
+            } else if (!clCreateKernelsInProgram(p, 64, k, &nk)) while (nk) clReleaseKernel(k[--nk]);
+            t[j] = now() - t[j];
+            clReleaseProgram(p);
+            if (bad) break;
+        }
+        if (i >= 0) { printf("%d %.9f %d\n", i, bad ? 0 : median(t, 3), bad); fflush(stdout); }
+        free(src);
+    }
+    return 0;
+}
+static void real_programs(const char *self, const Impl *im, int n, const char *const *from) {
+    int i, j, k, some = 0;
+    printf("\nOpenCL programs of thea, built in one process (ms). Each row: %d different programs that its tests build\n\n%-18s%10s%10s%10s%10s%10s\n", NSAMPLE, "", "median", "least", "most", "together", "failed");
+    for (i = 0; i < n; i++) {
+        char cmd[2400], line[200];
+        double t[NSAMPLE], v, sum = 0;
+        int m = 0, bad = 0;
+        FILE *p;
+        snprintf(cmd, sizeof cmd, "OCL_ICD_VENDORS='%s' %s=%s RHEA_CACHE=0 CUDA_CACHE_DISABLE=1 __GL_SHADER_DISK_CACHE=0 MESA_SHADER_CACHE_DISABLE=true POCL_KERNEL_CACHE=0 '%s' -build '%s' '%s'",
+                 im[i].vendors, im[i].env, im[i].val, self, im[i].what, from[i]);
+        if (!(p = popen(cmd, "r"))) continue;
+        while (fgets(line, sizeof line, p)) if (sscanf(line, "%d %lf %d", &j, &v, &k) == 3) { if (k) bad++; else { t[m++] = v * 1e3; sum += v * 1e3; } }
+        pclose(p);
+        if (!m) { printf("%-18s%10s\n", im[i].name, "-"); continue; }
+        some = 1;
+        v = median(t, m);
+        printf("%-18s%10.1f%10.1f%10.1f%10.0f%10d\n", im[i].name, v, t[0], t[m - 1], sum, bad);
+        if (csv) fprintf(csv, "thea-opencl,%d programs,%s,%.3f,%.3f,3\n", m, im[i].name, v, t[0]);
+        fflush(stdout);
+    }
+    if (some) quiet();
+}
+static void real_files(const Tool *t, int nt, const char *from) { /* all C files, one after the other, each a new process */
+    char *file[NFILE];
+    int n = list(from, ".c", file, NFILE), i, j, r;
+    Cell *c = calloc((size_t)nt, sizeof *c);
+    const char *names[16];
+    if (!n) return;
+    for (r = 0; r < 4; r++) for (j = 0; j < nt; j++) {
+        double s = now();
+        if (c[j].bad || (c[j].n && c[j].sum > 3)) continue;
+        for (i = 0; i < n && !c[j].bad; i++) { char cmd[4096]; expand(cmd, sizeof cmd, t[j].cmd, file[i]); if (run(cmd)) { c[j].bad = 1; if (env("BENCH_VERBOSE")) fprintf(stderr, "%s fails: %s\n", t[j].name, file[i]); } }
+        s = now() - s;
+        if (r || s > 2) { c[j].t[c[j].n++] = s; c[j].sum += s; }
+    }
+    for (j = 0; j < nt; j++) names[j] = t[j].name;
+    { char title[200]; snprintf(title, sizeof title, "The C files of thea's library (%d files), one after the other (ms)", n); header(title, names, nt); }
+    printf("%-10s", "thea");
+    for (j = 0; j < nt; j++) cell(names[j], "thea-c", "thea", c[j].t, c[j].n, c[j].n, c[j].bad);
+    putchar('\n');
+    quiet();
+    free(c);
+}
+
 static char *fmt(const char *f, const char *a, const char *b, const char *c) { char *p = malloc(4000); snprintf(p, 4000, f, a, b ? b : "", c ? c : ""); return p; }
 
 int main(int argc, char **argv) {
     const char *rhea = env("BENCH_RHEA"), *gcc = env("BENCH_GCC"), *clang = env("BENCH_CLANG"), *tcc = env("BENCH_TCC"), *rcc = env("BENCH_RCC"), *nvcc = env("BENCH_NVCC"),
         *ptxas = env("BENCH_PTXAS"), *nvrtc = env("BENCH_NVRTC"), *pocl = env("BENCH_POCL"), *nvidia = env("BENCH_NVIDIA_OPENCL"), *inc = env("BENCH_LIBC_INCLUDE"), *vendors = env("BENCH_RHEA_VENDORS"), *sm = env("BENCH_SM"),
-        *part = env("BENCH_PARTS"); /* g: GPU code, c: C, j: JIT */
+        *part = env("BENCH_PARTS"); /* g: GPU code, c: C, j: JIT, t: thea */
     Tool t[16];
     Impl im[16];
     int n = 0, i;
@@ -348,9 +455,10 @@ int main(int argc, char **argv) {
     if (!(dir = env("BENCH_DIR")) || !(work = env("BENCH_WORK"))) die("run it with", "just bench-compile");
     if (env("BENCH_BUDGET")) budget = atof(env("BENCH_BUDGET"));
     if (argc == 4 && !strcmp(argv[1], "-jit")) return jit(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "-build")) return builds(argv[2], argv[3]);
     if (!rhea || !gcc) die("rhea and gcc are needed;", "run it with `just bench-compile`");
     if (!sm) sm = "sm_89";
-    if (!part) part = "gcj";
+    if (!part) part = "gcjt";
     mkdir(work, 0777);
     snprintf(path, sizeof path, "%s/times.csv", work);
     if ((csv = fopen(path, "w"))) fputs("table,program,compiler,median_ms,least_ms,runs\n", csv);
@@ -407,8 +515,33 @@ int main(int argc, char **argv) {
         }
         if (nvidia) IMPL("nvidia:opencl", nvidia, "opencl", "", "BENCH_X", "1");
         if (nvrtc) IMPL("nvidia:nvrtc", "", "nvrtc", nvrtc, "BENCH_X", "1");
-        if (vendors) IMPL("rhea:radeon", vendors, "opencl", "AMD", "RHEA_GPU", "vulkan");
+        if (vendors) IMPL("rhea:radeon", vendors, "opencl", "RADV", "RHEA_GPU", "vulkan");
         in_process(argv[0], im, n);
+    }
+    if (strchr(part, 't') && env("BENCH_THEA")) {
+        const char *thea = env("BENCH_THEA"), *gpu = fmt("%s/thea-gpu", work, NULL, NULL), *cpu = fmt("%s/thea-cpu", work, NULL, NULL), *from[16];
+        char *flags = fmt("-w -fPIC -std=gnu11 -I%s/include -I%s/src -I%s/build/rcc/gen", thea, thea, thea), *sys;
+        others();
+        n = 0;
+        if (vendors) {
+            from[n] = gpu; IMPL("rhea:vulkan *", vendors, "", "NVIDIA", "RHEA_GPU", "vulkan");
+            from[n] = gpu; IMPL("rhea:cuda", vendors, "", "NVIDIA", "RHEA_GPU", "cuda");
+        }
+        if (nvidia) { from[n] = gpu; IMPL("nvidia:opencl", nvidia, "", "", "BENCH_X", "1"); }
+        if (vendors) { from[n] = cpu; IMPL("rhea:cpu", vendors, "", "", "RHEA_DEVICES", "cpu"); }
+        if (pocl) { from[n] = cpu; IMPL("pocl:cpu *", pocl, "", "", "POCL_DEVICES", "cpu"); }
+        real_programs(argv[0], im, n, from);
+        puts("* The driver, or pocl, makes the machine code only when a kernel is launched, which is not counted here.");
+        others();
+        flags = fmt("%s -I%s", flags, env("BENCH_CL_HEADERS"), NULL); sys = fmt("%s -isystem %s", flags, inc ? inc : "/usr/include", NULL);
+        n = 0;
+#define FILES(nm, c, level, fl) (t[n].name = nm, t[n].ext = "c", t[n++].cmd = fmt("%s " level " %s -c IN -o %s/thea.o", c, fl, work))
+        FILES("rhea-O0", rhea, "-O0", flags); FILES("rhea-O2", rhea, "-O2", flags);
+        if (tcc) FILES("tcc", tcc, "", sys);
+        if (rcc) FILES("rcc-O2", rcc, "-O2 -U__SSE__ -U__SSE2__", flags);
+        FILES("gcc-O0", gcc, "-O0", sys); FILES("gcc-O2", gcc, "-O2", sys);
+        if (clang) { FILES("clang-O0", clang, "-O0", sys); FILES("clang-O2", clang, "-O2", sys); }
+        real_files(t, n, fmt("%s/src", thea, NULL, NULL));
     }
     if (csv) { fclose(csv); printf("\nThe medians are of 3 to %d runs, or 1 if that takes more than 2 s. All numbers: %s/times.csv\n", MAXRUN, work); }
     return 0;

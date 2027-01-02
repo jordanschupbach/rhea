@@ -38,7 +38,13 @@
 #include "cxx/lambda.c"
 #include "cxx/tmpl.c"
 #include "cxx/main.c"
-#include "cl_text.h" /* prelude.cl and macros.cl, made by cmake */
+#include "cl_text.h" /* macros.cl and host_lib.c, made by cmake */
+#ifndef RHEA_MAKE_PRELUDE
+#include "cl_prelude.h" /* made by cmake/prelude.c */
+#else
+static const unsigned char bi_text[1];
+static const struct { const char *name; uint32_t at, sets; int dual; } bi_table[1];
+#endif
 
 static void cc_keywords(CC *C) {
     static const char *const names[] = {"",
@@ -195,6 +201,22 @@ static void cc_parse(CC *C) {
     while (C->t->k != T_EOF) pd_toplevel(C);
 }
 
+static void bi_load(CC *C, const char *text) {
+    static File file = {NULL, "<built-in>", "", 0, 0, 0};
+    C->in = pp_lex(C, &file, text, 1);
+    cc_parse(C);
+}
+
+static const char *bi_source(CC *C, const char *name) {
+    const rh_Options *o = C->o;
+    int set = (o->flush32 ? BI_FLUSH32 : 0) | (o->no_double ? BI_NODOUBLE : 0) | (o->weak_div ? BI_WEAKDIV : 0) | (o->waves ? BI_WAVES : 0) | (o->target == RH_CPU ? BI_CPU : 0);
+    size_t lo = 0, hi = sizeof bi_table / sizeof *bi_table, mid;
+    while (lo < hi) { mid = (lo + hi) / 2; if (strcmp(bi_table[mid].name, name) < 0) lo = mid + 1; else hi = mid; }
+    for (; lo < sizeof bi_table / sizeof *bi_table && !strcmp(bi_table[lo].name, name); lo++)
+        if (bi_table[lo].sets >> set & 1 && (!bi_table[lo].dual || C->dual)) return (const char *)bi_text + bi_table[lo].at;
+    return NULL;
+}
+
 #define SR_MARK "#pragma rhea spirv\n" /* the first line of a source made by read_spirv.c */
 static char *cc_takelog(CC *C) { char *p = C->log.p; memset(&C->log, 0, sizeof C->log); return p; }
 
@@ -233,21 +255,11 @@ static rh_Module *cc_compile(const rh_Options *o, const char *const *src, int ns
         int i, mark;
         Sym *f;
         C->inprelude = 1;
-        if (o->flush32) { cc_begin(C, "<prelude>", "#define FLUSH32\n"); cc_drain(C); }
-        if (o->no_double) { cc_begin(C, "<prelude>", "#define NO_DOUBLE\n"); cc_drain(C); }
-        if (o->weak_div) { cc_begin(C, "<prelude>", "#define WEAK_DIV\n"); cc_drain(C); }
-        cc_begin(C, "<prelude>", (const char *)prelude_cl);
-        cc_parse(C);
         C->dual = *dual;
-        if (C->dual) { cc_begin(C, "<rules>", (const char *)rules_cl); cc_parse(C); }
-        cc_begin(C, "<images>", (const char *)image_cl);
-        cc_parse(C);
-        { char s[40]; sprintf(s, "#define RH_GROUP %d\n%s", o->target == RH_CPU ? RH_GROUP_CPU : RH_GROUP_GPU, o->waves ? "#define WAVES\n" : ""); cc_begin(C, "<groups>", s); cc_drain(C); }
-        cc_begin(C, "<groups>", (const char *)group_cl);
-        cc_parse(C);
+        bi_load(C, (const char *)bi_text); /* the types */
         { Sym *y = cc_id(C, "sampler_t")->sym; y->ty = ty_qual(C, y->ty, Q_CONST, 0); y->ty->q = 0; y->ty->rec = &sampler_rec; }
         C->inprelude = 0;
-        mark = C->nbind;
+        mark = C->nbuiltin = C->nbind;
         for (i = 0; i < nsrc; i++) {
             Sym *g;
             int std = C->std, single = C->fp32const, il = !strncmp(src[i], SR_MARK, sizeof SR_MARK - 1);
@@ -280,7 +292,7 @@ static rh_Module *cc_compile(const rh_Options *o, const char *const *src, int ns
     return m;
 }
 
-/* The rules for derivatives are only read if the program takes some; if that turns out later, as with names from options or headers, we begin again. */
+/* The rules for derivatives are only there if the program takes some; if that turns out later, as with names from options or headers, we begin again. */
 rh_Module *rh_compile(const rh_Options *o, const char *const *src, int nsrc, char **log) {
     int i, dual = 0, had;
     rh_Module *m;

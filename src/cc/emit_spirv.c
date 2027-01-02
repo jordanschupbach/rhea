@@ -44,7 +44,7 @@ typedef struct {
     uint32_t main, ext, push, lid, wgid, esc, local[4], face[12]; int nface;
     int size_at[3], local_at[4];
     uint32_t f32, f64;                    /* the types, if used */
-    int small, atomic64, flatom, fma, argpush, dead, waves, shuffles;
+    int small, atomic64, flatom, fma, argpush, dead, waves, shuffles, hide;
     uint32_t wave[4];                     /* the size, number, .. of sub-groups */
     BB *b; int nb, *order, nreach, bad;
     Loop *loop;
@@ -206,6 +206,21 @@ static uint32_t sp_small(Spv *S, int mt, uint32_t word, uint32_t shift) { /* a s
 
 /* ---- memory ---- */
 
+static uint32_t sp_member(Spv *S, int at) { /* a word of the push constants */
+    return sp_v(S, Sp_Load, U32T, 1, sp_v(S, Sp_AccessChain, sp_ptr(S, SC_PUSH, U32T), 3, S->push, sp_u32(S, 0), sp_u32(S, (uint32_t)at / 4)), 0, 0);
+}
+
+/* A number that is added to an address, in a way that Mesa's RADV does not see it if it is negative. It takes such
+   numbers out of addresses, as an offset of 32 bits and the rest. Of v[i - 2], v[i] and v[i + 1] with 8 or 16 bits it
+   first makes one read at -2 and then, as that is not aligned, several again: at 0xfffffffe + 2, which loses the
+   carry. They read 4 GiB too low, and that resets the GPU, with the desktop on it (Mesa 26.3.3 and older ones). The
+   upper half becomes something only known at run time: a launch has at least one group. */
+static int sp_hides(Spv *S, int64_t v) { return S->hide && (v < 0 || v > 0x7fffffff); }
+static uint32_t sp_hidden(Spv *S, int64_t v) {
+    uint32_t some = sp_v(S, Sp_INotEqual, sp_bool(S), 2, sp_member(S, (int)offsetof(rh_Push, groups)), sp_u32(S, 0), 0);
+    return sp_pair(S, sp_u32(S, (uint32_t)v), sp_v(S, Sp_Select, U32T, 3, some, sp_u32(S, (uint32_t)((uint64_t)v >> 32)), sp_u32(S, (uint32_t)((uint64_t)v >> 32) ^ 1)));
+}
+
 static uint32_t sp_at(Spv *S, int r, int64_t off) { /* an offset with 32 bits */
     uint32_t a;
     if (S->konst[r]) return sp_u32(S, (uint32_t)(S->kval[r] + off));
@@ -246,7 +261,7 @@ static uint32_t sp_pointer(Spv *S, int as, int mt, int r, int64_t off) { /* to _
         return sp_v(S, Sp_AccessChain, sp_ptr(S, SC_WORKGROUP, t), 3, S->local[lg], sp_u32(S, 0), a);
     }
     a = sp_use(S, r);
-    if (off) a = sp_v(S, Sp_IAdd, U64T, 2, a, sp_u64(S, (uint64_t)off), 0);
+    if (off) a = sp_v(S, Sp_IAdd, U64T, 2, a, sp_hides(S, off) ? sp_hidden(S, off) : sp_u64(S, (uint64_t)off), 0);
     return sp_v(S, Sp_ConvertUToPtr, sp_ptr(S, SC_PHYSICAL, t), 1, a, 0, 0);
 }
 
@@ -326,9 +341,6 @@ static void sp_atomic(Spv *S, Ins *i) {
     sp_set(S, i->d, id);
 }
 
-static uint32_t sp_member(Spv *S, int at) { /* a word of the push constants */
-    return sp_v(S, Sp_Load, U32T, 1, sp_v(S, Sp_AccessChain, sp_ptr(S, SC_PUSH, U32T), 3, S->push, sp_u32(S, 0), sp_u32(S, (uint32_t)at / 4)), 0, 0);
-}
 static uint32_t sp_member8(Spv *S, int at) { uint32_t lo = sp_member(S, at); return sp_pair(S, lo, sp_member(S, at + 4)); }
 
 static uint32_t sp_argword(Spv *S, int off) {
@@ -522,6 +534,11 @@ static void sp_ins(Spv *S, Ins *i) {
             if (n < 32) l = sp_v(S, Sp_BitwiseOr, U32T, 2, sp_v(S, Sp_ShiftRightLogical, U32T, 2, sp_low(S, a), sp_u32(S, n), 0), sp_v(S, Sp_ShiftLeftLogical, U32T, 2, h, sp_u32(S, 32 - n), 0), 0);
             sp_set(S, i->d, sp_pair(S, l, sp_v(S, Sp_ShiftRightArithmetic, U32T, 2, h, sp_u32(S, n < 32 ? n : 31), 0)));
             return;
+        }
+        if (t >= I64 && (i->op == O_ADD || i->op == O_SUB)) {
+            int sub = i->op == O_SUB;
+            if (S->konst[i->b] && sp_hides(S, sub ? (int64_t)(0 - (uint64_t)S->kval[i->b]) : S->kval[i->b])) { sp_set(S, i->d, sp_v(S, Sp_IAdd, T, 2, a, sp_hidden(S, sub ? (int64_t)(0 - (uint64_t)S->kval[i->b]) : S->kval[i->b]), 0)); return; }
+            if (S->konst[i->a] && sp_hides(S, S->kval[i->a])) a = sp_hidden(S, S->kval[i->a]);
         }
         if (i->op == O_DIV) b = sp_v(S, sg ? Sp_SDiv : Sp_UDiv, T, 2, a, b, 0);
         else if (i->op == O_REM && sg) b = sp_v(S, Sp_ISub, T, 2, a, sp_v(S, Sp_IMul, T, 2, sp_v(S, Sp_SDiv, T, 2, a, b, 0), b, 0), 0); /* Vulkan does not define SRem for negative numbers */
@@ -975,6 +992,7 @@ int rh_emit_spirv(rh_Module *m, int kernel, const rh_SpvTarget *t, rh_Spirv *out
     S->push = sp_outer(S, SC_PUSH, sp_block(S, U32T, sp_u32(S, (uint32_t)(S->argpush ? i : (int)sizeof(rh_Push)) / 4), 4));
     S->esc = sp_variable(S, U32T);
     sp_registers(S);
+    if (t->radv) for (i = 0; i < S->f->nins; i++) { const Ins *p = &S->f->ins[i]; if ((p->op == I_LOAD || p->op == I_STORE) && p->mt < I32 && p->as != RH_PRIVATE && p->as != RH_LOCAL) S->hide = 1; }
     entry = S->next++;
     S->now = 1;
     sp_tree(S, 0);

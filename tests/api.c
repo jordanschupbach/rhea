@@ -281,11 +281,9 @@ static void t_large(void) {
     OK(clSetKernelArg(k, 0, sizeof a, &a));
     e = clEnqueueNDRangeKernel(Q, k, 2, NULL, g2, one, 0, NULL, NULL);
     if (!e) e = clEnqueueReadBuffer(Q, a, CL_TRUE, 0, TALL * 2 * 4, u, 0, NULL, NULL);
-    { char s[64] = ""; clGetDeviceInfo(D, CL_DRIVER_VERSION, sizeof s, s, NULL); if (!strncmp(s, "CUDA", 4)) goto skip; } /* it has a limit of 65535 */
     OK(e);
     for (bad = i = 0; i < TALL * 2; i++) bad += u[i] != (cl_uint)(i / 2 * 3 + i % 2);
     IS(bad, 0);
-skip:
     clReleaseKernel(k); clReleaseMemObject(a);
     /* transfers in several parts, from odd places */
     for (i = 0; i < BIG; i++) x[i] = (char)(i * 7 + (i >> 12));

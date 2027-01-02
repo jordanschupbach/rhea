@@ -130,9 +130,12 @@ static int cuda_run(cl_device_id d, Launch *l) {
     CUstr s = NULL;
     CUptr print = 0;
     void *args[1];
-    int e = 0, i;
+    char *block;
+    rh_Part part;
+    size_t y, z;
+    int e = 0;
     ON(d);
-    for (i = 0; i < 3; i++) if (l->groups[i] > (size_t)g->grid[i]) return CL_OUT_OF_RESOURCES;
+    if (l->groups[0] > (size_t)g->grid[0] || (l->groups[1] | l->groups[2]) >> 32) return CL_OUT_OF_RESOURCES;
     pthread_mutex_lock(&g->lock);
     if (g->nidle) s = g->idle[--g->nidle];
     pthread_mutex_unlock(&g->lock);
@@ -144,9 +147,17 @@ static int cuda_run(cl_device_id d, Launch *l) {
         a = print;
         memcpy(l->block + l->k->argsize + offsetof(rh_Hidden, printf_buf), &a, 8);
     }
-    args[0] = l->block;
-    if (!e) e = cuLaunchKernel(((GpuProgram *)l->native)->fn[l->index], (unsigned)l->groups[0], (unsigned)l->groups[1], (unsigned)l->groups[2],
-                               (unsigned)l->local[0], (unsigned)l->local[1], (unsigned)l->local[2], (unsigned)l->localmem, s, args, NULL);
+    if (!(args[0] = block = malloc(l->blocksize + sizeof part)) && !e) e = 2; /* out of memory */
+    if (!e) memcpy(block, l->block, l->blocksize);
+    part.groups[0] = (uint32_t)l->groups[1]; part.groups[1] = (uint32_t)l->groups[2];
+    for (z = 0; !e && z < l->groups[2]; z += (size_t)g->grid[2]) for (y = 0; !e && y < l->groups[1]; y += (size_t)g->grid[1]) {
+        size_t ny = l->groups[1] - y, nz = l->groups[2] - z;
+        part.base[0] = (uint32_t)y; part.base[1] = (uint32_t)z;
+        memcpy(block + l->blocksize, &part, sizeof part);
+        e = cuLaunchKernel(((GpuProgram *)l->native)->fn[l->index], (unsigned)l->groups[0], (unsigned)(ny < (size_t)g->grid[1] ? ny : (size_t)g->grid[1]), (unsigned)(nz < (size_t)g->grid[2] ? nz : (size_t)g->grid[2]),
+                           (unsigned)l->local[0], (unsigned)l->local[1], (unsigned)l->local[2], (unsigned)l->localmem, s, args, NULL);
+    }
+    free(block);
     if (!e) e = cuStreamSynchronize(s);
     if (print) {
         uint32_t used = 0;

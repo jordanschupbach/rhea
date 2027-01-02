@@ -147,13 +147,48 @@ static int bi_find(CC *C, Ident *id) { /* index + 1, or minus B_.. for names wit
 
 static const char *const kindname[] = {"", "i8", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f16", "f32", "f64"};
 
+/* The functions of prelude.cl and its like are only parsed when a program uses them, which may be in the middle of
+   a function of the program, or while code is generated. bi_table has their texts, see cmake/prelude.c. */
+enum { BI_FLUSH32 = 1, BI_NODOUBLE = 2, BI_WEAKDIV = 4, BI_WAVES = 8, BI_CPU = 16, BI_SETS = 32 };
+static void bi_load(CC *C, const char *text);
+static const char *bi_source(CC *C, const char *name);
+
+static void bi_flip(CC *C, int i) { /* exchanges what a name means with what it meant before it was bound */
+    Bind *b = &C->bind[i];
+    int at = b->id->at[b->kind];
+    void *v;
+    if (b->kind == 2) { v = b->id->label; b->id->label = b->old; } else if (b->kind) { v = b->id->tag; b->id->tag = b->old; } else { v = b->id->sym; b->id->sym = b->old; }
+    b->old = v;
+    b->id->at[b->kind] = b->oldat; b->oldat = at;
+}
+
+static Sym *bi_lazy(CC *C, Ident *id) { /* what a name that begins with __rh_ stands for, or NULL */
+    const char *text;
+    int i, n = C->nbind;
+    CC was;
+    if (id->sym || C->host || id->len < 6 || memcmp(id->s, "__rh_", 5) || !(text = bi_source(C, id->s))) return id->sym;
+    was = *C;
+    for (i = n - 1; i >= C->nbuiltin; i--) bi_flip(C, i); /* the names of the program mean nothing here */
+    C->fn = NULL; C->sw = NULL; C->swty = NULL; C->vlapre = NULL; C->vlasp = NULL; C->preattr = NULL; C->sattr = NULL;
+    C->inproto = C->ninc = C->access = C->spirv = C->fp32const = C->inloop = C->inswitch = 0;
+    C->std = 120;
+    C->scope = C->nbuiltin = n; /* one of our functions may need another: what is hidden now stays so */
+    C->inprelude = C->plain = 1;
+    bi_load(C, text);
+    C->t = was.t; C->in = was.in; C->ninc = was.ninc; C->plain = was.plain; C->inprelude = was.inprelude; C->std = was.std; C->spirv = was.spirv; C->fp32const = was.fp32const;
+    C->fn = was.fn; C->sw = was.sw; C->swty = was.swty; C->inloop = was.inloop; C->inswitch = was.inswitch; C->access = was.access; C->brace = was.brace;
+    C->vlapre = was.vlapre; C->vlasp = was.vlasp; C->inproto = was.inproto; C->preattr = was.preattr; C->sattr = was.sattr; C->scope = was.scope; C->nbuiltin = was.nbuiltin;
+    for (i = C->nbuiltin; i < n; i++) bi_flip(C, i);
+    return id->sym;
+}
+
 static Sym *bi_prelude(CC *C, const char *name, int kind, int lanes) { /* its function in prelude.cl, or NULL */
     char s[96];
     Ident *id;
     if (lanes) sprintf(s, "__rh_%s_%s_%d", name, kindname[kind], lanes);
     else sprintf(s, "__rh_%s_%s", name, kindname[kind]);
     id = cc_id(C, s);
-    return id->sym && id->sym->kind == SY_FUNC ? id->sym : NULL;
+    return bi_lazy(C, id) && id->sym->kind == SY_FUNC ? id->sym : NULL;
 }
 
 static int bi_native(CC *C, int m, int kind) { /* does the target have this function? */
@@ -325,7 +360,7 @@ static Node *bi_imagecall(CC *C, Tok *t, Node **v, int nargs, int op) {
         bi_count(C, t, nargs, 1);
         if ((!strcmp(t->id->s, "get_image_height") && k < K2D) || (!strcmp(t->id->s, "get_image_depth") && k != K3D) || (!strcmp(t->id->s, "get_image_array_size") && k != K1DA && k != K2DA) || (op == 7 && k < K2D)) cc_error(C, t, "'%s' cannot take '%s'", t->id->s, ty_str(C, v[0]->ty));
         sprintf(name, "__rh_%s", t->id->s);
-        s = cc_id(C, name)->sym;
+        s = bi_lazy(C, cc_id(C, name));
         w[0] = nd_ccast(C, t, s->ty->params->ty, v[0]);
         n = px_call(C, t, s, bi_list(C, w, 1), 1);
         if (op == 7 && k != K3D) { Node *q = nd_new(C, N_SWZ, t, ty_vec(C, INT, 2), n, NULL); q->swz[1] = 1; return q; }
@@ -350,7 +385,7 @@ static Node *bi_imagecall(CC *C, Tok *t, Node **v, int nargs, int op) {
         w[3] = bi_four(C, t, v[2], c);
     }
     sprintf(name, "%s%s", fn[op], op >= 3 ? "" : c == FLOAT ? "_f" : "_i");
-    s = cc_id(C, name)->sym;
+    s = bi_lazy(C, cc_id(C, name));
     w[0] = nd_ccast(C, t, s->ty->params->ty, v[0]);
     n = px_call(C, t, s, bi_list(C, w, 4), 4);
     if (op == 1) return nd_new(C, N_BITS, t, ty_vec(C, INT, 4), n, NULL);

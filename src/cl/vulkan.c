@@ -767,6 +767,7 @@ static cl_device_id vk_open(const VkFns *f, VkPhysicalDevice phys, const char *w
     pthread_mutex_init(&g->lock, NULL);
     if (vk_start(g)) { free(d); free(g); return NULL; }
     g->t.maxpush = (int)g->make.range.size;
+    g->t.radv = p12.driverID == VK_DRIVER_ID_MESA_RADV;
     g->t.denorm32 = p12.shaderDenormPreserveFloat32 == VK_TRUE;
     g->t.denorm64 = p12.shaderDenormPreserveFloat64 == VK_TRUE;
     g->t.nan = p12.shaderSignedZeroInfNanPreserveFloat32 && (p12.shaderSignedZeroInfNanPreserveFloat64 || !on.features.shaderFloat64);

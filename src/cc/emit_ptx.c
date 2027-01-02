@@ -160,7 +160,11 @@ static void px_ins(Ptx *P, Ins *i) {
     case I_CTX:
         if (i->u.i < CX_OFFSET) {
             static const char *const v[] = {"tid", "ctaid", "ntid", "nctaid"};
-            buf_f(b, "mov.u32 %%t0, %%%s.%c; cvt.u64.u32 %s, %%t0;", v[i->u.i / 3], "xyz"[i->u.i % 3], R(i->d));
+            int dim = (int)(i->u.i % 3), what = (int)(i->u.i / 3), at = P->k->argsize + (int)sizeof(rh_Hidden);
+            if (dim && what == CX_NGROUPS / 3) { buf_f(b, "ld.param.u32 %%t0, [A+%d]; cvt.u64.u32 %s, %%t0;", at + (int)offsetof(rh_Part, groups) + (dim - 1) * 4, R(i->d)); break; }
+            buf_f(b, "mov.u32 %%t0, %%%s.%c; ", v[what], "xyz"[dim]);
+            if (dim && what == CX_GROUP / 3) buf_f(b, "ld.param.u32 %%t1, [A+%d]; add.u32 %%t0, %%t0, %%t1; ", at + (int)offsetof(rh_Part, base) + (dim - 1) * 4);
+            buf_f(b, "cvt.u64.u32 %s, %%t0;", R(i->d));
         } else if (i->u.i == CX_DIM) buf_f(b, "ld.param.u32 %%t0, [A+%d]; cvt.u64.u32 %s, %%t0;", P->k->argsize + (int)offsetof(rh_Hidden, work_dim), R(i->d));
         else buf_f(b, "ld.param.u64 %s, [A+%d];", R(i->d), P->k->argsize + (int)(i->u.i == CX_PRINTF ? offsetof(rh_Hidden, printf_buf) : (size_t)(i->u.i - CX_OFFSET) * 8));
         break;
@@ -235,9 +239,9 @@ char *rh_emit_ptx(rh_Module *m, int sm) {
             at += s->size;
             if (s->align > align) align = s->align;
         }
-        buf_f(&b, "\n.visible .entry k%d(.param .align 8 .b8 A[%d])\n{\n", (int)(P.k - C->kern), /* names may be too long for the driver */ P.k->argsize + (int)sizeof(rh_Hidden));
+        buf_f(&b, "\n.visible .entry k%d(.param .align 8 .b8 A[%d])\n{\n", (int)(P.k - C->kern), /* names may be too long for the driver */ P.k->argsize + (int)(sizeof(rh_Hidden) + sizeof(rh_Part)));
         if (at) buf_f(&b, "  .local .align %d .b8 depot[%lld];\n", align, (long long)at);
-        buf_f(&b, "  .reg .pred %%p<1>; .reg .b32 %%t<1>; .reg .b16 %%h<1>; .reg .b64 %%u<1>; .reg .b32 %%w<8>; .reg .b32 %%xi<2>; .reg .b64 %%xl<2>; .reg .f32 %%xf<2>; .reg .f64 %%xd<2>;\n  .reg .b32 %%i<%d>; .reg .b64 %%l<%d>; .reg .f32 %%f<%d>; .reg .f64 %%d<%d>;\n", P.f->nreg, P.f->nreg, P.f->nreg, P.f->nreg);
+        buf_f(&b, "  .reg .pred %%p<1>; .reg .b32 %%t<2>; .reg .b16 %%h<1>; .reg .b64 %%u<1>; .reg .b32 %%w<8>; .reg .b32 %%xi<2>; .reg .b64 %%xl<2>; .reg .f32 %%xf<2>; .reg .f64 %%xd<2>;\n  .reg .b32 %%i<%d>; .reg .b64 %%l<%d>; .reg .f32 %%f<%d>; .reg .f64 %%d<%d>;\n", P.f->nreg, P.f->nreg, P.f->nreg, P.f->nreg);
         for (j = 0; j < P.f->nins; j++) px_ins(&P, &P.f->ins[j]);
         buf_f(&b, "}\n");
         free(P.slot);

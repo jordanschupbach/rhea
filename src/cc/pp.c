@@ -702,7 +702,7 @@ static Tok *pp_next(CC *C) {
             C->in = t->next;
             continue;
         }
-        if (pp_expand(C)) continue;
+        if (!C->plain && pp_expand(C)) continue;
         if (t->k != T_EOF) C->in = t->next;
         return t;
     }

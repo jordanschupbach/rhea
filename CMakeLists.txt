@@ -34,18 +34,25 @@ endif()
 
 # The built-in functions, as text in a header.
 set(gen ${CMAKE_BINARY_DIR}/gen)
-set(texts ${CMAKE_SOURCE_DIR}/src/cc/prelude.cl ${CMAKE_SOURCE_DIR}/src/cc/image.cl ${CMAKE_SOURCE_DIR}/src/cc/group.cl ${CMAKE_SOURCE_DIR}/src/cc/macros.cl ${CMAKE_SOURCE_DIR}/src/cc/rules.cl ${CMAKE_SOURCE_DIR}/src/cc/host_lib.c)
-add_custom_command(OUTPUT ${gen}/cl_text.h
-  COMMAND ${CMAKE_COMMAND} -DOUT=${gen}/cl_text.h "-DFILES=${texts}" -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
-  DEPENDS ${texts} cmake/embed.cmake VERBATIM)
-add_custom_target(cl_text DEPENDS ${gen}/cl_text.h)
+set(cc_dir ${CMAKE_SOURCE_DIR}/src/cc)
+function(rhea_embed out)
+  add_custom_command(OUTPUT ${out} COMMAND ${CMAKE_COMMAND} -DOUT=${out} "-DFILES=${ARGN}" -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake DEPENDS ${ARGN} cmake/embed.cmake VERBATIM)
+endfunction()
+rhea_embed(${gen}/cl_text.h ${cc_dir}/macros.cl ${cc_dir}/host_lib.c)
+rhea_embed(${gen}/prelude_text.h ${cc_dir}/prelude.cl ${cc_dir}/image.cl ${cc_dir}/group.cl ${cc_dir}/rules.cl)
 
 # The compiler, for OpenCL C.
 file(GLOB cc_parts CONFIGURE_DEPENDS src/cc/*.c src/cc/*.h src/cc/cxx/*)
+# The functions written in OpenCL C go through our own preprocessor first, one by one.
+add_executable(make_prelude cmake/prelude.c)
+target_include_directories(make_prelude PRIVATE ${gen} src/cc)
+target_link_libraries(make_prelude PRIVATE m)
+set_property(SOURCE cmake/prelude.c APPEND PROPERTY OBJECT_DEPENDS "${cc_parts};${gen}/cl_text.h;${gen}/prelude_text.h")
+set_property(SOURCE cmake/prelude.c PROPERTY COMPILE_OPTIONS "-O0;-w") # it only runs once
+add_custom_command(OUTPUT ${gen}/cl_prelude.h COMMAND make_prelude ${gen}/cl_prelude.h DEPENDS make_prelude VERBATIM)
 add_library(rhcc OBJECT src/cc/cc.c)
 target_include_directories(rhcc PRIVATE ${gen})
-add_dependencies(rhcc cl_text)
-set_property(SOURCE src/cc/cc.c APPEND PROPERTY OBJECT_DEPENDS "${cc_parts};${gen}/cl_text.h")
+set_property(SOURCE src/cc/cc.c APPEND PROPERTY OBJECT_DEPENDS "${cc_parts};${gen}/cl_text.h;${gen}/cl_prelude.h")
 
 add_executable(rhea src/driver/main.c src/driver/host.c src/driver/link.c $<TARGET_OBJECTS:rhcc>)
 target_include_directories(rhea PRIVATE src/cc)

@@ -329,6 +329,8 @@ struct CC {
     struct SavedMacro *saved;           /* #pragma push_macro */
     int pack, packs[32], npacks;        /* #pragma pack: the most that a member is aligned to, or 0 */
     int inprelude;
+    int plain;                          /* the input has no macros: it is a text of bi_table */
+    int nbuiltin;                       /* bind has names of the program from here on; before it are our own types, and what bi_lazy hides */
     int host;                           /* C for this computer, not OpenCL C */
     int nofuse, nocontract;  /* no x * y + z in one step: in our own functions; in the program */
     struct Attr *preattr;               /* attributes read before a declaration */

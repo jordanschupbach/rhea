@@ -15,7 +15,8 @@ static const char usage[] =
     "  -emit-ptx   write the kernels as PTX, for NVIDIA GPUs\n"
     "  -emit-x64   write the machine code of the kernels for the CPU; -lanes=1 or 16 (AVX-512), 8 (AVX2);\n"
     "              -part: the version for groups that do not fill all lanes\n"
-    "  -emit-spirv write a kernel as SPIR-V, for Vulkan (the first one, or that of -kernel NAME)\n"
+    "  -emit-spirv write a kernel as SPIR-V, for Vulkan (the first one, or that of -kernel NAME);\n"
+    "              -radv: for Mesa's driver of Radeons, which needs some care\n"
     "  -march=smN  the GPU to write PTX for (default sm_70)\n"
     "  -fsoft-math use rhea's own math functions on the CPU too\n"
     "  -o FILE     the output (default: standard output)\n"
@@ -36,7 +37,7 @@ static char *readfile(const char *path, size_t *size) {
 int main(int argc, char **argv) {
     const char *in = NULL, *out = NULL, *name = NULL, *src;
     char *text, *res = NULL, *log = NULL, *opts = calloc(1, 1);
-    int i, mode = 'c', sm = 70, lanes = 16, part = 0, status = 1;
+    int i, mode = 'c', sm = 70, lanes = 16, part = 0, radv = 0, status = 1;
     rh_Options o;
     rh_Spirv spv;
     size_t n = 0, size;
@@ -55,6 +56,7 @@ int main(int argc, char **argv) {
         else if (!strncmp(a, "-lanes=", 7)) lanes = atoi(a + 7);
         else if (!strcmp(a, "-part")) part = 1;
         else if (!strcmp(a, "-emit-spirv")) mode = 's';
+        else if (!strcmp(a, "-radv")) radv = 1;
         else if (!strcmp(a, "-kernel") && i + 1 < argc) name = argv[++i];
         else if (!strcmp(a, "-fsoft-math")) o.soft_math = 1;
         else if (!strncmp(a, "-march=sm", 9)) sm = atoi(a + 9 + (a[9] == '_'));
@@ -83,7 +85,8 @@ int main(int argc, char **argv) {
     else {
         rh_Module *m = rh_compile(&o, &src, 1, &log);
         if (m && mode == 's') {
-            static const rh_SpvTarget t = {1, 1, 1, 1, 1, 1, 256};
+            rh_SpvTarget t = {1, 1, 1, 1, 1, 1, 256, 0};
+            t.radv = radv;
             for (i = 0; i < m->nkernel && name && strcmp(name, m->kernel[i].name); i++) {}
             if (i == m->nkernel) fputs("rhea: there is no such kernel\n", stderr);
             else if (!rh_emit_spirv(m, i, &t, &spv)) { res = (char *)spv.code; n = spv.n * 4; }
