@@ -47,6 +47,15 @@ with *cmd: build
 bench: build
     @build/rcc/bench
 
+# how long compilers take: rhea, nvcc, gcc, clang, tcc, other OpenCLs. Parts: g (GPU code), c (CPU code), j (JIT)
+bench-compile parts="gcj": build
+    @if [ -z "${BENCH_NVCC:-}" ]; then exec nix develop .#bench -c just bench-compile {{parts}}; fi; \
+    gcc -O2 bench/compile/run.c -o build/bench-compile -I$RHEA_OPENCL_HEADERS -L$(dirname $RHEA_TEST_ICD_LOADER) -Wl,-rpath,$(dirname $RHEA_TEST_ICD_LOADER) -lOpenCL -ldl -lm && \
+    d={{justfile_directory()}} && PATH=$BENCH_AS:$PATH BENCH_PARTS={{parts}} BENCH_DIR=$d/bench/compile BENCH_WORK=$d/build/bench \
+    BENCH_RHEA=${BENCH_RHEA:-$d/build/rcc/rhea} BENCH_RHEA_VENDORS=${BENCH_RHEA_VENDORS:-$d/build/rcc/vendors} BENCH_RCC={{rcc}} BENCH_GCC_WRAPPED=gcc \
+    BENCH_SM=${BENCH_SM:-sm_120} BENCH_NVIDIA_OPENCL=/run/opengl-driver/etc/OpenCL/vendors \
+    BENCH_BIG=$d/src/cc/cc.c BENCH_BIG_FLAGS=-I$d/build/rcc/gen build/bench-compile
+
 # regenerate third_party/revise/rcc.h from a revise checkout (REVISE_DIR)
 update-revise:
     make -C {{revise}} CC=cc build/rcc.h

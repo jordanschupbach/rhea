@@ -14,8 +14,27 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
         inherit (pkgs) lib stdenv;
+        # NVIDIA's compilers, which are not free software: only for the shell "bench".
+        cuda =
+          (import nixpkgs {
+            inherit system;
+            config.allowUnfreePredicate = p: lib.any (l: l.shortName or "" == "CUDA EULA" || lib.hasPrefix "NVidia" (l.shortName or "")) (lib.toList p.meta.license);
+          }).cudaPackages;
       in
-      {
+      rec {
+        # `just bench-compile`: other compilers to compare with. Without the scripts that nixpkgs
+        # puts around gcc and clang, which take time themselves.
+        devShells.bench = devShells.default.overrideAttrs (old: {
+          BENCH_GCC = "${stdenv.cc.cc}/bin/gcc";
+          BENCH_AS = "${stdenv.cc.bintools.bintools}/bin";
+          BENCH_CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+          BENCH_TCC = "${pkgs.tinycc.out}/bin/tcc";
+          BENCH_LIBC_INCLUDE = "${lib.getDev stdenv.cc.libc}/include";
+          BENCH_POCL = "${pkgs.pocl}/etc/OpenCL/vendors";
+          BENCH_NVCC = "${cuda.cuda_nvcc}/bin/nvcc -I${lib.getInclude cuda.cuda_cudart}/include -I${lib.getInclude cuda.cuda_crt}/include";
+          BENCH_PTXAS = "${cuda.cuda_nvcc}/bin/ptxas";
+          BENCH_NVRTC = "${lib.getLib cuda.cuda_nvrtc}/lib/libnvrtc.so";
+        });
         devShells.default = pkgs.mkShell (
           {
             packages = [

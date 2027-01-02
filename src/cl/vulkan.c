@@ -415,7 +415,14 @@ static int vk_pipeline(Vk *g, VkProgram *p, int k, const size_t *local, size_t l
     return vk_error("compiling a kernel", r);
 }
 
-static size_t vk_localmem(const Launch *l) { return l->localmem < 16 ? 16 : (l->localmem + 15) & ~(size_t)15; }
+/* Every size takes a pipeline of its own, and drivers need long for one: so there are only four
+   sizes between n and 2 n. */
+static size_t vk_localmem(const Launch *l, size_t most) {
+    size_t n = l->localmem < 16 ? 16 : (l->localmem + 15) & ~(size_t)15, step = 16, m;
+    while (step * 8 <= n) step *= 2;
+    m = (n + step - 1) / step * step;
+    return m > most ? n : m;
+}
 static int vk_inside(const Launch *l) { return ((VkProgram *)l->native)->k[l->index].spv.push; } /* are the arguments push constants? */
 
 static void vk_launch(Vk *g, VkJob *j, Launch *l, VkPipeline pipe, size_t off) { /* writes the commands; off: place for the arguments in j->stage */
@@ -445,7 +452,7 @@ static int vk_runs(cl_device_id d, Launch **l, int n) { /* all in one submission
     size_t stage = 0;
     int e, i;
     for (i = 0; i < n; i++) {
-        size_t m = vk_localmem(l[i]);
+        size_t m = vk_localmem(l[i], d->localsize);
         if (m > d->localsize) return CL_OUT_OF_RESOURCES;
         if ((e = vk_pipeline(g, (VkProgram *)l[i]->native, l[i]->index, l[i]->local, m, &pipe[i])) != 0) return CL_OUT_OF_RESOURCES;
         if (!vk_inside(l[i])) stage += (l[i]->blocksize + 255) & ~(size_t)255;

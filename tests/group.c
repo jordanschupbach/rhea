@@ -96,8 +96,33 @@ static void t_vars(void) {
     OK(clReleaseMemObject(m)); OK(clReleaseKernel(w)); OK(clReleaseKernel(r));
 }
 
+static void sizes(void) { /* local memory of any size up to all that there is, to its last byte */
+    cl_program p = build("kernel void fill_(global uint *bad, local uint *a, uint n, uint seed) {\n"
+                         "    uint l = (uint)get_local_id(0), i, wrong = 0;\n"
+                         "    for (i = l; i < n; i += 16) a[i] = i * seed + (uint)get_group_id(0);\n"
+                         "    barrier(CLK_LOCAL_MEM_FENCE);\n"
+                         "    for (i = l; i < n; i += 16) wrong += a[n - 1 - i] != (n - 1 - i) * seed + (uint)get_group_id(0);\n"
+                         "    if (wrong) atomic_add(bad, wrong);\n"
+                         "}", "");
+    cl_kernel k = kernel(p, "fill_");
+    cl_uint bad = 0, n, seed = 77;
+    cl_mem m = buffer(4, &bad);
+    cl_ulong most;
+    size_t g = 64, l = 16;
+    OK(clGetDeviceInfo(D, CL_DEVICE_LOCAL_MEM_SIZE, sizeof most, &most, NULL));
+    OK(clSetKernelArg(k, 0, sizeof m, &m)); OK(clSetKernelArg(k, 3, 4, &seed));
+    for (n = 1; n * 4 <= most; n = n == most / 4 ? n + 1 : n + n / 3 + 1 > most / 4 ? (cl_uint)(most / 4) : n + n / 3 + 1) {
+        OK(clSetKernelArg(k, 1, n * 4, NULL)); OK(clSetKernelArg(k, 2, 4, &n));
+        OK(clEnqueueNDRangeKernel(Q, k, 1, NULL, &g, &l, 0, NULL, NULL));
+    }
+    OK(clEnqueueReadBuffer(Q, m, CL_TRUE, 0, 4, &bad, 0, NULL, NULL)); CHECK(!bad);
+    OK(clSetKernelArg(k, 1, most + 4, NULL)); CHECK(clEnqueueNDRangeKernel(Q, k, 1, NULL, &g, &l, 0, NULL, NULL) == CL_OUT_OF_RESOURCES);
+    clReleaseMemObject(m); clReleaseKernel(k); clReleaseProgram(p);
+}
+
 int main(void) {
     start();
+    sizes();
     p = build(src, "-cl-std=CL3.0");
     t_int(); t_uint(); t_long(); t_ulong(); t_float(); t_double(); t_truth(); t_vars();
     OK(clReleaseProgram(p));
